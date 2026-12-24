@@ -119,7 +119,7 @@ function shortStatus(b: ConflictBlock) {
     case "mine":
       return tr("用我的", "Mine");
     case "theirs":
-      return tr("用对方", "Theirs");
+      return tr("用 SVN 上的", "Theirs");
     case "base":
       return tr("用基准", "Base");
     case "both":
@@ -137,7 +137,7 @@ function blockStatusText(b: ConflictBlock) {
     case "mine":
       return tr("已采用「用我的」", "Using Mine");
     case "theirs":
-      return tr("已采用「用对方」", "Using Theirs");
+      return tr("已采用「用 SVN 上的」", "Using Theirs");
     case "base":
       return tr("已采用「用基准」", "Using Base");
     case "both":
@@ -444,12 +444,12 @@ onBeforeUnmount(() => {
         <div class="mw-binary-choices">
           <label :class="{ active: binaryChoice === 'mine' }">
             <input v-model="binaryChoice" type="radio" value="mine" />
-            <b>{{ tr("保留我的版本", "Keep mine") }}</b>
+            <b>{{ tr("用我的（本地版本）", "Keep mine") }}</b>
             <span>{{ tr("工作副本当前文件", "Current working copy file") }}</span>
           </label>
           <label :class="{ active: binaryChoice === 'theirs' }">
             <input v-model="binaryChoice" type="radio" value="theirs" />
-            <b>{{ tr("采用对方版本", "Use theirs") }}</b>
+            <b>{{ tr("用 SVN 上的（仓库版本）", "Use theirs") }}</b>
             <span>{{ tr("仓库传入的版本", "Incoming repository version") }}</span>
           </label>
         </div>
@@ -528,7 +528,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="mw-card-actions" @click.stop>
                   <button type="button" class="mw-act" :class="{ active: dec(b).choice === 'mine' }" @click="choose(b, 'mine')">{{ tr("用我的", "Mine") }}</button>
-                  <button type="button" class="mw-act" :class="{ active: dec(b).choice === 'theirs' }" @click="choose(b, 'theirs')">{{ tr("用对方", "Theirs") }}</button>
+                  <button type="button" class="mw-act" :class="{ active: dec(b).choice === 'theirs' }" @click="choose(b, 'theirs')">{{ tr("用 SVN 上的", "Theirs") }}</button>
                   <button type="button" class="mw-act" :class="{ active: dec(b).choice === 'both' }" @click="choose(b, 'both')">{{ tr("都保留", "Both") }}</button>
                   <button type="button" class="mw-act" :class="{ active: dec(b).choice === 'base' }" :disabled="!b.base.length" :title="!b.base.length ? tr('当前 SVN 未提供基准段', 'No base section available') : ''" @click="choose(b, 'base')">{{ tr("用基准", "Base") }}</button>
                   <button type="button" class="mw-act" :class="{ active: dec(b).choice === 'manual' }" @click="choose(b, 'manual')">{{ tr("手改", "Edit") }}</button>

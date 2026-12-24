@@ -69,6 +69,15 @@ pub struct ConflictApplyResult {
     pub resolve_error: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictResolveResult {
+    pub path: String,
+    pub choice: String,
+    pub backup_path: Option<String>,
+    pub output: String,
+}
+
 /// 某个路径被忽略的原因说明（只读查询，不修改任何东西）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -907,6 +916,67 @@ impl SvnCliEngine {
             p.into_os_string(),
         ])
         .map(|s| s.trim().to_string())
+    }
+
+    /// 冲突快捷解决：
+    /// - `mine-full`：保留本地版本（我的）
+    /// - `theirs-full`：采用 SVN 上的版本（对方 / 仓库版本）
+    /// 执行前备份当前工作文件，避免覆盖后无法找回。
+    pub fn resolve_conflict(&self, path: &str, choice: &str) -> SvnResult<ConflictResolveResult> {
+        let normalized = choice.trim().to_ascii_lowercase();
+        let accept = match normalized.as_str() {
+            "mine" | "mine-full" | "working" => "mine-full",
+            "theirs" | "theirs-full" => "theirs-full",
+            _ => {
+                return Err(SvnError::Other(format!(
+                    "不支持的冲突解决方式：{choice}（仅支持 mine-full / theirs-full）"
+                )))
+            }
+        };
+        let p = absolute_path(path);
+        let backup_path = if p.is_file() {
+            let bytes = fs::read(&p).map_err(|e| SvnError::Other(format!("读取冲突文件失败：{e}")))?;
+            let file_name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let backup_root = std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("APPDATA"))
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("ColaSvn")
+                .join("backups");
+            fs::create_dir_all(&backup_root)
+                .map_err(|e| SvnError::Other(format!("创建备份目录失败：{e}")))?;
+            let backup = backup_root.join(format!("{stamp}-resolve-{accept}-{file_name}.bak"));
+            fs::write(&backup, &bytes)
+                .map_err(|e| SvnError::Other(format!("写入冲突备份失败：{e}")))?;
+            Some(backup.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let pstr = p.to_string_lossy().to_string();
+        let out = self.resolve_with_accept(&pstr, accept)?;
+        let output = out.trim().to_string();
+        Ok(ConflictResolveResult {
+            path: pstr,
+            choice: accept.to_string(),
+            backup_path,
+            output: if output.is_empty() {
+                if accept == "theirs-full" {
+                    "已用 SVN 上的版本解决冲突".to_string()
+                } else {
+                    "已用我的版本解决冲突".to_string()
+                }
+            } else {
+                output
+            },
+        })
     }
 
     fn nearest_info(&self, p: &Path) -> Option<WorkingCopyInfo> {

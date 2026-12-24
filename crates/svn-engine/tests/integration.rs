@@ -158,6 +158,58 @@ fn real_svn_engine_roundtrip() {
 }
 
 #[test]
+fn resolve_conflict_mine_full_and_theirs_full() {
+    let engine = match SvnCliEngine::discover() {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let (wc, repo) = setup_repo(&engine);
+    let trunk = wc.join("trunk");
+    let scene = trunk.join("art/scene/RoleHeadItem.scene");
+    let wc2 = wc.parent().unwrap().join("wc2");
+    let url = format!("file:///{}", repo.to_string_lossy().replace('\\', "/"));
+    run_svn(engine.svn_path(), &["checkout", &url, &wc2.to_string_lossy(), "--non-interactive"]);
+    let scene2 = wc2.join("trunk/art/scene/RoleHeadItem.scene");
+
+    // 1) mine-full：保留本地版本并清除冲突
+    fs::write(&scene2, "{\"hit\":\"theirs\"}\n").unwrap();
+    run_svn(
+        engine.svn_path(),
+        &["commit", &scene2.to_string_lossy(), "-m", "theirs 1", "--non-interactive", "--encoding", "UTF-8"],
+    );
+    fs::write(&scene, "{\"hit\":\"mine\"}\n").unwrap();
+    assert!(engine.update(&trunk.to_string_lossy()).unwrap().conflicts >= 1);
+    let mine = engine.resolve_conflict(&scene.to_string_lossy(), "mine-full").unwrap();
+    assert_eq!(mine.choice, "mine-full");
+    assert!(mine.backup_path.as_ref().map(|p| Path::new(p).is_file()).unwrap_or(false));
+    let entries = engine.status(&wc.to_string_lossy()).unwrap();
+    assert!(!entries.iter().any(|e| e.conflicted), "mine-full should clear conflict");
+    let content = fs::read_to_string(&scene).unwrap();
+    assert!(content.contains("mine"), "mine-full should keep local content: {content}");
+    assert!(!content.contains("<<<<<<<"), "mine-full should remove conflict markers");
+
+    // 2) theirs-full：采用 SVN 上的版本并清除冲突
+    engine.revert(&[scene.to_string_lossy().to_string()]).unwrap();
+    fs::write(&scene2, "{\"hit\":\"theirs2\"}\n").unwrap();
+    run_svn(
+        engine.svn_path(),
+        &["commit", &scene2.to_string_lossy(), "-m", "theirs 2", "--non-interactive", "--encoding", "UTF-8"],
+    );
+    fs::write(&scene, "{\"hit\":\"mine2\"}\n").unwrap();
+    assert!(engine.update(&trunk.to_string_lossy()).unwrap().conflicts >= 1);
+    let theirs = engine.resolve_conflict(&scene.to_string_lossy(), "theirs-full").unwrap();
+    assert_eq!(theirs.choice, "theirs-full");
+    assert!(theirs.backup_path.as_ref().map(|p| Path::new(p).is_file()).unwrap_or(false));
+    let entries = engine.status(&wc.to_string_lossy()).unwrap();
+    assert!(!entries.iter().any(|e| e.conflicted), "theirs-full should clear conflict");
+    let content = fs::read_to_string(&scene).unwrap();
+    assert!(content.contains("theirs2"), "theirs-full should use repository content: {content}");
+    assert!(!content.contains("<<<<<<<"), "theirs-full should remove conflict markers");
+
+    let _ = fs::remove_dir_all(wc.parent().unwrap());
+}
+
+#[test]
 fn ignored_items_toggle_and_repo_list() {
     let engine = match SvnCliEngine::discover() {
         Ok(e) => e,

@@ -95,6 +95,15 @@ export interface DiffStats {
   modifies: number;
 }
 
+export type ConflictResolveChoice = "mine-full" | "theirs-full";
+
+export interface ConflictResolveResult {
+  path: string;
+  choice: string;
+  backupPath: string | null;
+  output: string;
+}
+
 export interface CompareResult {
   path: string;
   fileName: string;

@@ -549,6 +549,19 @@ async fn svn_resolve(state: State<'_, AppState>, path: String) -> Result<String,
 }
 
 #[tauri::command]
+async fn svn_resolve_conflict(
+    state: State<'_, AppState>,
+    path: String,
+    choice: String,
+) -> Result<svn_engine::ConflictResolveResult, String> {
+    let engine = engine_for(&state)?;
+    tauri::async_runtime::spawn_blocking(move || engine.resolve_conflict(&path, &choice))
+        .await
+        .map_err(|e| format!("任务执行失败：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn svn_checkout(
     state: State<'_, AppState>,
     url: String,
@@ -1320,6 +1333,7 @@ pub fn run() {
             svn_revert_to_revision,
             svn_cleanup,
             svn_resolve,
+            svn_resolve_conflict,
             svn_checkout,
             log_start,
             log_cancel,

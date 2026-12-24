@@ -24,6 +24,8 @@ const phase = ref<"" | "update" | "delete" | "add" | "commit">("");
 const errorText = ref("");
 const result = ref<CommitResult | null>(null);
 const history = ref<string[]>([]);
+const resolvingConflict = ref<string | null>(null);
+const conflictNotice = ref("");
 /** 提交前自动更新后，用实时 status 替换打开窗口时的快照。 */
 const liveEntries = ref<StatusEntry[]>([...props.entries]);
 const updateNotice = ref("");
@@ -104,8 +106,8 @@ function openRowMenu(ev: MouseEvent, e: StatusEntry) {
   const rel = normRelPath(e.relPath);
   const idx = rel.lastIndexOf("/");
   const parentDir = idx > 0 ? rel.slice(0, idx) : "";
-  const maxX = Math.max(8, window.innerWidth - 264);
-  const maxY = Math.max(8, window.innerHeight - 112);
+  const maxX = Math.max(8, window.innerWidth - 284);
+  const maxY = Math.max(8, window.innerHeight - (e.conflicted ? 286 : 126));
   rowMenu.value = {
     x: Math.min(ev.clientX, maxX),
     y: Math.min(ev.clientY, maxY),
@@ -158,6 +160,88 @@ function restoreHiddenRule(index: number) {
       if (DEFAULT_SELECTED_KINDS.includes(kindKey(e.kind))) next.add(e.path);
     }
     selected.value = next;
+  }
+}
+
+function refreshAfterConflictResolve(resolvedPath?: string) {
+  return api.status(props.root, props.scope || null, false).then((refreshed) => {
+    liveEntries.value = refreshed.entries;
+    const next = newSelectedPaths(refreshed.entries);
+    if (resolvedPath) {
+      const justResolved = refreshed.entries.find((x) => x.path === resolvedPath);
+      if (justResolved && isCommittable(justResolved) && !justResolved.conflicted && !isHiddenEntry(justResolved)) {
+        next.add(resolvedPath);
+      }
+    }
+    selected.value = next;
+    return api.notifyWorkingCopyChanged(props.root).catch(() => undefined);
+  });
+}
+
+async function resolveConflictEntry(entry: StatusEntry, choice: "mine-full" | "theirs-full") {
+  if (busy.value || resolvingConflict.value) return;
+  resolvingConflict.value = entry.path;
+  errorText.value = "";
+  conflictNotice.value = "";
+  closeRowMenu();
+  try {
+    const res = await api.resolveConflict(entry.path, choice);
+    await refreshAfterConflictResolve(entry.path);
+    const backupNote = res.backupPath ? "；原文件已备份" : "";
+    conflictNotice.value = `已用${choice === "theirs-full" ? " SVN 上的版本" : "我的版本"}解决冲突：${entry.relPath}${backupNote}`;
+  } catch (err) {
+    errorText.value = `解决冲突失败（${entry.relPath}）：${err}`;
+    await refreshAfterConflictResolve().catch(() => undefined);
+  } finally {
+    resolvingConflict.value = null;
+  }
+}
+
+async function resolveAllConflicts(choice: "mine-full" | "theirs-full") {
+  if (busy.value || resolvingConflict.value) return;
+  const targets = conflicts.value.slice();
+  if (!targets.length) return;
+  resolvingConflict.value = "__batch__";
+  errorText.value = "";
+  conflictNotice.value = "";
+  closeRowMenu();
+  let ok = 0;
+  const failed: string[] = [];
+  for (const entry of targets) {
+    try {
+      await api.resolveConflict(entry.path, choice);
+      ok += 1;
+    } catch (err) {
+      failed.push(`${entry.relPath}（${err}）`);
+    }
+  }
+  await refreshAfterConflictResolve().catch((err) => {
+    errorText.value = `刷新状态失败：${err}`;
+  });
+  resolvingConflict.value = null;
+  if (ok) {
+    conflictNotice.value = `已用${choice === "theirs-full" ? " SVN 上的版本" : "我的版本"}解决 ${ok} 个冲突${failed.length ? `，${failed.length} 个失败` : ""}。`;
+  }
+  if (failed.length) {
+    errorText.value = `以下冲突解决失败：\n${failed.join("\n")}`;
+  }
+}
+
+async function manualResolveEntry(entry: StatusEntry) {
+  if (busy.value || resolvingConflict.value) return;
+  resolvingConflict.value = entry.path;
+  errorText.value = "";
+  conflictNotice.value = "";
+  closeRowMenu();
+  try {
+    await api.resolve(entry.path);
+    await refreshAfterConflictResolve(entry.path);
+    conflictNotice.value = `已标记为解决（保留当前内容）：${entry.relPath}`;
+  } catch (err) {
+    errorText.value = `标记为解决失败（${entry.relPath}）：${err}`;
+    await refreshAfterConflictResolve().catch(() => undefined);
+  } finally {
+    resolvingConflict.value = null;
   }
 }
 
@@ -490,12 +574,29 @@ function openCompareEntry(e: StatusEntry) {
       </header>
 
       <div v-if="conflicts.length" class="block-banner">
-        <b>有 {{ conflicts.length }} 个冲突未解决，提交已阻塞</b>
-        <span>自动更新或本地状态检测到以下冲突文件；先处理这些文件并标记为解决，再回来提交：</span>
-        <ul>
-          <li v-for="c in conflicts" :key="c.path"><code>{{ c.relPath }}</code> · {{ formatKind(c) }}</li>
-        </ul>
+        <div class="block-banner-head">
+          <div>
+            <b>有 {{ conflicts.length }} 个冲突未解决，提交已阻塞</b>
+            <span>用它的 = 采用 SVN 上的版本（覆盖本地）；用我的 = 保留本地版本。两种方式都会清除冲突状态并自动备份原文件。</span>
+          </div>
+          <div class="conflict-batch-actions">
+            <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click="resolveAllConflicts('theirs-full')">全部用 SVN 上的</button>
+            <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click="resolveAllConflicts('mine-full')">全部用我的</button>
+          </div>
+        </div>
+        <div class="conflict-list">
+          <div v-for="c in conflicts" :key="c.path" class="conflict-item">
+            <code :title="c.relPath">{{ c.relPath }}</code>
+            <div class="conflict-item-actions">
+              <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(c, 'theirs-full')">用它的（SVN 上的）</button>
+              <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(c, 'mine-full')">用我的</button>
+              <button type="button" class="conflict-btn merge" :disabled="busy || Boolean(resolvingConflict)" @click.stop="openCompareEntry(c)">打开合并…</button>
+            </div>
+          </div>
+        </div>
       </div>
+      <div v-if="conflictNotice" class="conflict-notice">{{ conflictNotice }}</div>
+      <div v-if="errorText" class="error-box banner-error">{{ errorText }}</div>
 
       <div v-if="result" class="success-box">
         <div class="success-head">
@@ -581,7 +682,15 @@ function openCompareEntry(e: StatusEntry) {
                   <span class="st">{{ formatKind(e) }}</span>
                 </span>
                 <span class="path" :title="e.path">{{ e.relPath }}</span>
-                <small>{{ kindKey(e.kind) === "conflicted" ? "需先解决冲突" : "不纳入提交" }}</small>
+                <small v-if="kindKey(e.kind) === 'conflicted'">需先解决冲突</small>
+                <small v-else>不纳入提交</small>
+                <div v-if="kindKey(e.kind) === 'conflicted' || e.conflicted" class="conflict-row-actions" @click.stop>
+                  <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(e, 'theirs-full')">
+                    {{ resolvingConflict === e.path ? "处理中…" : "用它的（SVN 上的）" }}
+                  </button>
+                  <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(e, 'mine-full')">用我的</button>
+                  <button type="button" class="conflict-btn merge" :disabled="busy || Boolean(resolvingConflict)" @click.stop="openCompareEntry(e)">打开合并…</button>
+                </div>
               </div>
               <div v-if="!eligible.length && !nonEligible.length" class="empty-line">
                 {{ hiddenEntries.length ? "当前变更已被屏蔽，可在上方「已屏蔽」中恢复。" : "没有需要提交的本地变更。" }}
@@ -610,7 +719,7 @@ function openCompareEntry(e: StatusEntry) {
               <span>历史消息</span>
               <button v-for="(m, i) in history" :key="i" class="hist-item" :disabled="busy" @click="useHistoryMessage(m)" :title="m">{{ m.split('\n')[0].slice(0, 42) }}</button>
             </div>
-            <div v-if="errorText" class="error-box">{{ errorText }}</div>
+            <div v-if="errorText && !conflicts.length" class="error-box">{{ errorText }}</div>
             <div class="commit-foot">
               <span class="hint">
                 <template v-if="phase === 'delete'">① 正在把缺失项标记为 SVN 删除…</template>
@@ -637,6 +746,25 @@ function openCompareEntry(e: StatusEntry) {
       @click.stop
       @contextmenu.prevent
     >
+      <template v-if="rowMenu.entry.conflicted">
+        <button type="button" class="row-menu-btn conflict-menu-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click="resolveConflictEntry(rowMenu.entry, 'theirs-full')">
+          <span>用它的（SVN 上的）</span>
+          <code>采用仓库版本并清除冲突</code>
+        </button>
+        <button type="button" class="row-menu-btn conflict-menu-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click="resolveConflictEntry(rowMenu.entry, 'mine-full')">
+          <span>用我的</span>
+          <code>保留本地版本并清除冲突</code>
+        </button>
+        <button type="button" class="row-menu-btn" :disabled="busy || Boolean(resolvingConflict)" @click="closeRowMenu(); openCompareEntry(rowMenu.entry)">
+          <span>打开冲突合并…</span>
+          <code>逐块 3-Way 合并</code>
+        </button>
+        <button type="button" class="row-menu-btn" :disabled="busy || Boolean(resolvingConflict)" @click="manualResolveEntry(rowMenu.entry)">
+          <span>标记为解决（保留当前内容）</span>
+          <code>不再替换文件，仅清除冲突状态</code>
+        </button>
+        <div class="row-menu-sep"></div>
+      </template>
       <button type="button" class="row-menu-btn" @click="hideFromRow()">
         <span>屏蔽{{ rowMenu.isFolder ? "此文件夹" : "此文件" }}</span>
         <code>{{ rowMenu.entry.relPath }}</code>
@@ -805,7 +933,7 @@ textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
 .commit-tab.active{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink);font-weight:650;box-shadow:none}
 .commit-message label{font-size:12.5px;font-weight:650;color:var(--ink-soft)}
 .commit-message label small{font-weight:400;color:var(--ink-faint);margin-left:4px}
-textarea{resize:vertical;padding:12px 13px;font-size:13.5px;line-height:1.7;border-radius:10px;border-color:var(--line);background:var(--surface);color:var(--ink)}
+textarea{resize:vertical;padding:12px 13px;font-size:13.5px;line-height:1.7;border-radius:10px;border-color:var(--line);background:var(--surface);color:var(--ink);min-height:132px;flex:none}
 textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ring)}
 .history{gap:5px;font-size:11.5px}
 .hist-item{padding:6px 9px;border-radius:8px;background:var(--surface-raised);border:1px solid var(--line);font-size:11.5px;color:var(--ink-soft)}
@@ -818,4 +946,27 @@ textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ri
 .btn:hover{border-color:var(--line-strong);background:var(--surface-raised);color:var(--ink)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:700}
 .btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:var(--on-accent)}
+
+/* Conflict quick resolution */
+.block-banner-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.block-banner-head>div:first-child{display:flex;flex-direction:column;gap:3px;min-width:240px;flex:1}
+.block-banner-head b{font-size:13px}
+.block-banner-head span{color:var(--danger-ink);opacity:.88;line-height:1.5}
+.conflict-batch-actions{display:flex;gap:6px;flex:none;flex-wrap:wrap}
+.conflict-list{margin-top:8px;display:flex;flex-direction:column;gap:5px;max-height:142px;overflow:auto;padding-right:2px}
+.conflict-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;border:1px solid color-mix(in srgb,var(--danger) 26%,transparent);border-radius:8px;background:var(--surface)}
+.conflict-item code{font-family:var(--mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:var(--ink)}
+.conflict-item-actions{display:flex;gap:5px;flex:none;flex-wrap:wrap;justify-content:flex-end}
+.conflict-btn{height:26px;padding:0 9px;border:1px solid var(--line-strong);border-radius:7px;background:var(--surface);color:var(--ink-soft);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.conflict-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent-ink)}
+.conflict-btn:disabled{opacity:.45;cursor:not-allowed}
+.conflict-btn.theirs{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent-ink)}
+.conflict-btn.mine{border-color:color-mix(in srgb,var(--ok) 32%,var(--line));background:var(--ok-bg);color:var(--ok-ink)}
+.conflict-btn.merge{background:var(--surface-raised)}
+.conflict-notice{margin:10px 24px 0;padding:9px 12px;border:1px solid var(--ok);background:var(--ok-bg);color:var(--ok-ink);border-radius:9px;font-size:12px;line-height:1.5}
+.banner-error{margin:10px 24px 0}
+.conflict-row-actions{grid-column:2 / -1;display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.row-menu-sep{height:1px;background:var(--line);margin:4px 4px}
+.row-menu-btn:disabled{opacity:.45;cursor:not-allowed}
+.row-menu-btn:disabled:hover{background:transparent;color:var(--ink)}
 </style>

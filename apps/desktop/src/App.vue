@@ -37,6 +37,7 @@ const query = ref("");
 const searchInput = ref<HTMLInputElement | null>(null);
 const loading = ref(false);
 const busyJob = ref("");
+const resolvingConflict = ref<string | null>(null);
 const toast = ref<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
 const errorBanner = ref("");
 const svnState = ref<SvnDetection>({ available: false, path: null });
@@ -541,6 +542,24 @@ function resolveEntry(entry: StatusEntry) {
   );
 }
 
+async function resolveConflictEntry(entry: StatusEntry, choice: "mine-full" | "theirs-full") {
+  if (busyJob.value || resolvingConflict.value) return;
+  closeContext();
+  resolvingConflict.value = entry.path;
+  try {
+    const res = await api.resolveConflict(entry.path, choice);
+    const label = choice === "theirs-full" ? "用 SVN 上的版本" : "用我的版本";
+    const backup = res.backupPath ? `；原文件已备份` : "";
+    notify(`已${label}解决冲突：${entry.name}${backup}`, "ok");
+    await refreshStatus();
+  } catch (err) {
+    notify(`解决冲突失败（${entry.relPath}）：${err}`, "err");
+    await refreshStatus().catch(() => undefined);
+  } finally {
+    resolvingConflict.value = null;
+  }
+}
+
 function resolvePath(path: string) {
   askConfirm(
     "标记为解决？",
@@ -852,6 +871,14 @@ function ctxRevert(entry: StatusEntry) {
 function ctxResolve(entry: StatusEntry) {
   closeContext();
   resolveEntry(entry);
+}
+function ctxResolveConflict(entry: StatusEntry, choice: "mine-full" | "theirs-full") {
+  closeContext();
+  void resolveConflictEntry(entry, choice);
+}
+function ctxOpenMerge(entry: StatusEntry) {
+  closeContext();
+  void api.openMergeWindow(entry.path);
 }
 function ctxAdd(entry: StatusEntry) {
   closeContext();
@@ -1412,7 +1439,28 @@ onBeforeUnmount(() => {
                     >
                       <AppIcon class="op-ico ai-ignore" name="ignore" :size="15" />忽略
                     </button>
-                    <button v-if="selectedEntry.conflicted" class="btn-mini danger" @click="resolveEntry(selectedEntry)"><AppIcon class="op-ico ai-resolve" name="resolve" :size="15" />标记为解决</button>
+                    <template v-if="selectedEntry.conflicted">
+                      <button
+                        class="btn-mini resolve-theirs"
+                        :disabled="Boolean(busyJob) || Boolean(resolvingConflict)"
+                        title="采用 SVN 上的版本覆盖本地文件并清除冲突（会先备份当前文件）"
+                        @click="resolveConflictEntry(selectedEntry, 'theirs-full')"
+                      >
+                        <AppIcon class="op-ico ai-resolve" name="resolve" :size="15" />{{ resolvingConflict === selectedEntry.path ? "处理中…" : "用它的（SVN 上的）" }}
+                      </button>
+                      <button
+                        class="btn-mini resolve-mine"
+                        :disabled="Boolean(busyJob) || Boolean(resolvingConflict)"
+                        title="保留本地版本并清除冲突"
+                        @click="resolveConflictEntry(selectedEntry, 'mine-full')"
+                      >
+                        <AppIcon class="op-ico ai-commit" name="commit" :size="15" />用我的
+                      </button>
+                      <button class="btn-mini" :disabled="Boolean(busyJob) || Boolean(resolvingConflict)" @click="api.openMergeWindow(selectedEntry.path)">
+                        <AppIcon class="op-ico ai-diff" name="diff" :size="15" />打开合并
+                      </button>
+                      <button class="btn-mini danger" :disabled="Boolean(busyJob) || Boolean(resolvingConflict)" @click="resolveEntry(selectedEntry)"><AppIcon class="op-ico ai-resolve" name="resolve" :size="15" />标记为解决</button>
+                    </template>
                   </template>
                   <button class="btn-mini" @click="api.openPath(selectedEntry.path)"><AppIcon class="op-ico ai-open" name="open" :size="15" />打开位置</button>
                 </div>
@@ -1521,6 +1569,12 @@ onBeforeUnmount(() => {
         <button @click="ctxOpen(contextMenu.entry)"><AppIcon class="op-ico ai-open" name="open" :size="15" />打开位置</button>
       </template>
       <template v-else>
+        <template v-if="contextMenu.entry.conflicted">
+          <button :disabled="Boolean(busyJob) || Boolean(resolvingConflict)" @click="ctxResolveConflict(contextMenu.entry, 'theirs-full')"><AppIcon class="op-ico ai-resolve" name="resolve" :size="15" />用它的（SVN 上的）</button>
+          <button :disabled="Boolean(busyJob) || Boolean(resolvingConflict)" @click="ctxResolveConflict(contextMenu.entry, 'mine-full')"><AppIcon class="op-ico ai-commit" name="commit" :size="15" />用我的</button>
+          <button :disabled="Boolean(busyJob) || Boolean(resolvingConflict)" @click="ctxOpenMerge(contextMenu.entry)"><AppIcon class="op-ico ai-diff" name="diff" :size="15" />打开冲突合并…</button>
+          <hr />
+        </template>
         <button @click="ctxLog(contextMenu.entry)"><AppIcon class="op-ico ai-log" name="log" :size="15" />日志</button>
         <button @click="ctxDiff(contextMenu.entry)"><AppIcon class="op-ico ai-diff" name="diff" :size="15" />查看差异</button>
         <hr />
@@ -2112,6 +2166,10 @@ onBeforeUnmount(() => {
 .ctx-menu button{padding:8px 10px;border-radius:7px;font-size:12.5px;color:var(--ink-soft);gap:8px}
 .ctx-menu button:hover{background:var(--accent-soft);color:var(--accent-ink)}
 .ctx-menu hr{margin:4px 2px;border-top-color:var(--line)}
+.ctx-menu button:disabled{opacity:.45;cursor:not-allowed}
+.ctx-menu button:disabled:hover{background:transparent;color:var(--ink-soft)}
+.btn-mini.resolve-theirs{color:var(--accent-ink);border-color:var(--accent-line);background:var(--accent-soft)}
+.btn-mini.resolve-mine{color:var(--ok-ink);border-color:color-mix(in srgb,var(--ok) 32%,var(--line));background:var(--ok-bg)}
 .modal-mask{background:rgba(15,23,42,.45);backdrop-filter:blur(3px);padding:24px}
 .simple-modal{border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow-pop);min-width:440px;overflow:hidden}
 .simple-modal header{padding:15px 18px;border-bottom-color:var(--line);font-size:14px}

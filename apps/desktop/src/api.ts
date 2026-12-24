@@ -7,6 +7,7 @@ import type {
   CompareResult,
   ConflictApplyResult,
   ConflictFileModel,
+  ConflictResolveResult,
   IgnoreEdit,
   IgnoreInfo,
   LogEventPayload,
@@ -72,6 +73,8 @@ export const api = {
     invoke<RevertRevisionResult>("svn_revert_to_revision", { path, revision }),
   cleanup: (root: string) => invoke<string>("svn_cleanup", { root }),
   resolve: (path: string) => invoke<string>("svn_resolve", { path }),
+  resolveConflict: (path: string, choice: "mine-full" | "theirs-full") =>
+    invoke<ConflictResolveResult>("svn_resolve_conflict", { path, choice }),
   checkout: (url: string, dest: string) => invoke<string>("svn_checkout", { url, dest }),
   logStart: (query: LogQuery) => invoke<string>("log_start", { query }),
   logCancel: (jobId: string) => invoke<boolean>("log_cancel", { jobId }),
