@@ -1,0 +1,8 @@
+[package]
+name = "svn-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+svn-core = { path = "../svn-core" }
+serde.workspace = true

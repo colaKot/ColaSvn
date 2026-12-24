@@ -1,0 +1,10 @@
+/target/
+/apps/desktop/node_modules/
+/apps/desktop/dist/
+/bin/ColaSvn.exe
+/vendor/svn/
+/ui-design-runs/
+**/.DS_Store
+*.log
+/bin/icons/*.ico
+/bin/icons/colored/

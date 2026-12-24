@@ -1,0 +1,10 @@
+[package]
+name = "svn-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+svn-core = { path = "../svn-core" }
+svn-conflict = { path = "../svn-conflict" }
+quick-xml.workspace = true
+serde.workspace = true

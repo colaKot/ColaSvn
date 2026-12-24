@@ -1,0 +1,144 @@
+{
+  "name": "RustSVN Desktop",
+  "version": "1.0.0",
+  "description": "暖纸、深墨、锈橙的工程台账风格桌面客户端设计令牌。",
+  "styleSignature": {
+    "ground": "paper",
+    "typeVoice": "sans-cool",
+    "imageWorld": "none",
+    "layoutLogic": "grid",
+    "colorStrategy": "tri-role",
+    "motionVoice": "still"
+  },
+  "color": {
+    "light": {
+      "page": "#F1EEE5",
+      "surface": "#FCFAF4",
+      "surfaceRaised": "#F4F1E8",
+      "surfaceSunken": "#EAE6DA",
+      "sidebar": "#17201C",
+      "sidebarHover": "#222E28",
+      "ink": "#1B231F",
+      "inkSoft": "#3C4841",
+      "inkMuted": "#606D66",
+      "line": "rgba(29,35,31,.10)",
+      "lineStrong": "rgba(29,35,31,.20)",
+      "accent": "#B74924",
+      "accentHover": "#9D3C1B",
+      "accentSoft": "rgba(183,73,36,.11)",
+      "accentLine": "rgba(183,73,36,.38)",
+      "onAccent": "#FFF9F0",
+      "success": "#2E6F55",
+      "warning": "#6D490F",
+      "warningBg": "#F1E4C7",
+      "danger": "#A12D22",
+      "dangerInk": "#7D1C14",
+      "dangerBg": "#F2DAD4",
+      "info": "#335058",
+      "infoBg": "#E1E9EA",
+      "missing": "#494338",
+      "missingBg": "#E8E3D8",
+      "deleted": "#6B2D22",
+      "deletedBg": "#EFDCD6",
+      "diffAddBg": "#E4EFE6",
+      "diffAddInk": "#20523F",
+      "diffRemoveBg": "#F5E2DC",
+      "diffRemoveInk": "#7D1C14"
+    },
+    "dark": {
+      "page": "#121714",
+      "surface": "#1A211D",
+      "surfaceRaised": "#222B25",
+      "surfaceSunken": "#2A342E",
+      "sidebar": "#0B100E",
+      "sidebarHover": "#151D19",
+      "ink": "#F2F0E7",
+      "inkSoft": "#CBD2C8",
+      "inkMuted": "#9BA89F",
+      "line": "rgba(238,240,228,.09)",
+      "lineStrong": "rgba(238,240,228,.18)",
+      "accent": "#E1815C",
+      "accentHover": "#F0936E",
+      "accentSoft": "rgba(225,129,92,.15)",
+      "accentLine": "rgba(225,129,92,.44)",
+      "onAccent": "#1C110C",
+      "success": "#90D0AE",
+      "warning": "#E8BE77",
+      "warningBg": "rgba(205,152,66,.18)",
+      "danger": "#F1A296",
+      "dangerInk": "#F1A296",
+      "dangerBg": "rgba(214,88,74,.18)",
+      "info": "#A9C8D0",
+      "infoBg": "rgba(103,141,153,.18)",
+      "missing": "#D3CAB8",
+      "missingBg": "rgba(160,150,128,.18)",
+      "deleted": "#E8B0A0",
+      "deletedBg": "rgba(187,101,81,.18)",
+      "diffAddBg": "rgba(63,128,93,.20)",
+      "diffAddInk": "#9AD4B5",
+      "diffRemoveBg": "rgba(161,55,44,.22)",
+      "diffRemoveInk": "#F0A79C"
+    }
+  },
+  "statusRole": {
+    "modified": { "glyph": "M", "label": "已修改", "color": "warning" },
+    "added": { "glyph": "A", "label": "已新增", "color": "success" },
+    "deleted": { "glyph": "D", "label": "已删除", "color": "deleted" },
+    "conflict": { "glyph": "C", "label": "冲突", "color": "danger" },
+    "unversioned": { "glyph": "?", "label": "未受控", "color": "info" },
+    "missing": { "glyph": "!", "label": "缺失", "color": "missing" }
+  },
+  "typography": {
+    "ui": "\"Segoe UI Variable Text\", \"Microsoft YaHei UI\", \"Noto Sans SC\", sans-serif",
+    "display": "\"Bahnschrift\", \"Segoe UI Variable Display\", \"Microsoft YaHei UI\", sans-serif",
+    "mono": "\"Cascadia Mono\", Consolas, \"SFMono-Regular\", Menlo, monospace",
+    "scale": {
+      "pageTitle": { "size": 30, "weight": 700, "lineHeight": 1.15 },
+      "summaryNumber": { "size": 21, "weight": 700, "lineHeight": 1.1 },
+      "dialogTitle": { "size": 18, "weight": 700, "lineHeight": 1.3 },
+      "body": { "size": 13, "weight": 400, "lineHeight": 1.5 },
+      "fileRow": { "size": 12, "weight": 600, "lineHeight": 1.4 },
+      "label": { "size": 11, "weight": 600, "lineHeight": 1.4, "letterSpacing": "0.06em" },
+      "micro": { "size": 10.5, "weight": 500, "lineHeight": 1.5 }
+    }
+  },
+  "shape": {
+    "radius": {
+      "container": 0,
+      "control": 3,
+      "pill": 999
+    },
+    "borderWidth": {
+      "hairline": 1,
+      "emphasis": 2,
+      "sectionRule": 3
+    }
+  },
+  "spacing": {
+    "baseUnit": 4,
+    "scale": [0, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40],
+    "layout": {
+      "topbar": 48,
+      "sidebar": 228,
+      "inspector": 364,
+      "row": 38,
+      "jobBar": 52,
+      "logSplitTop": 47,
+      "logSplitBottom": 53
+    }
+  },
+  "elevation": {
+    "popover": "0 1px 2px rgba(24,18,12,.10), 0 12px 28px -10px rgba(24,18,12,.20)",
+    "modal": "0 1px 2px rgba(24,18,12,.08), 0 14px 34px -10px rgba(24,18,12,.18), 0 44px 90px -34px rgba(24,18,12,.28)"
+  },
+  "motion": {
+    "voice": "still",
+    "duration": { "instant": 0, "fast": 120, "normal": 180 },
+    "easing": "cubic-bezier(.2,.7,.2,1)",
+    "rule": "桌面后台任务以状态文本和进度轨迹表达，不依赖装饰性动效。"
+  },
+  "iconography": {
+    "style": "inline SVG, 1.75px stroke, 24px viewBox",
+    "rule": "状态必须同时有形状、符号和文字，不能只靠颜色。"
+  }
+}

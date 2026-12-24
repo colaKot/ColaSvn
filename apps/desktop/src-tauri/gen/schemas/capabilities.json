@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"ColaSvn main window capabilities","local":true,"windows":["main","task-*"],"permissions":["core:default","dialog:default"]}}

@@ -1,0 +1,32 @@
+[package]
+name = "colasvn"
+version = "0.1.0"
+description = "ColaSvn desktop client"
+edition = "2021"
+
+[lib]
+name = "colasvn_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "colasvn"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde.workspace = true
+serde_json.workspace = true
+svn-core = { path = "../../../crates/svn-core" }
+svn-engine = { path = "../../../crates/svn-engine" }
+svn-app = { path = "../../../crates/svn-app" }
+svn-cache = { path = "../../../crates/svn-cache" }
+svn-conflict = { path = "../../../crates/svn-conflict" }
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

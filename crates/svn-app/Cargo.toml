@@ -1,0 +1,9 @@
+[package]
+name = "svn-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+svn-core = { path = "../svn-core" }
+anyhow.workspace = true
+serde.workspace = true
