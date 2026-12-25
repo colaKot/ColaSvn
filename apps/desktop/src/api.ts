@@ -12,6 +12,7 @@ import type {
   IgnoreInfo,
   LogEventPayload,
   LogQuery,
+  MergeRevisionsResult,
   RepoEntry,
   RevertRevisionResult,
   RevisionPaths,
@@ -60,6 +61,19 @@ export const api = {
   openCompareWindow: (path: string) => invoke<void>("open_compare_window", { path }),
   openMergeWindow: (path: string) => invoke<void>("open_merge_window", { path }),
   add: (paths: string[]) => invoke<string>("svn_add", { paths }),
+  switchTo: (
+    path: string,
+    url: string,
+    opts?: { revision?: string; depth?: string; ignoreExternals?: boolean; ignoreAncestry?: boolean },
+  ) =>
+    invoke<string>("svn_switch", {
+      path,
+      url,
+      revision: opts?.revision ?? null,
+      depth: opts?.depth ?? null,
+      ignoreExternals: opts?.ignoreExternals ?? false,
+      ignoreAncestry: opts?.ignoreAncestry ?? false,
+    }),
   addForce: (paths: string[]) => invoke<string>("svn_add_force", { paths }),
   ignoreExplain: (path: string) => invoke<IgnoreInfo>("svn_ignore_explain", { path }),
   ignoreAdd: (path: string) => invoke<IgnoreEdit>("svn_ignore_add", { path }),
@@ -71,11 +85,35 @@ export const api = {
   revert: (paths: string[]) => invoke<string>("svn_revert", { paths }),
   revertToRevision: (path: string, revision: number) =>
     invoke<RevertRevisionResult>("svn_revert_to_revision", { path, revision }),
+  mergeRevisions: (
+    source: string,
+    target: string,
+    revisions: number[],
+    opts?: { ignoreAncestry?: boolean; ignoreExternals?: boolean },
+  ) =>
+    invoke<MergeRevisionsResult>("svn_merge_revisions", {
+      source,
+      target,
+      revisions,
+      ignoreAncestry: opts?.ignoreAncestry ?? false,
+      ignoreExternals: opts?.ignoreExternals ?? false,
+    }),
   cleanup: (root: string) => invoke<string>("svn_cleanup", { root }),
   resolve: (path: string) => invoke<string>("svn_resolve", { path }),
   resolveConflict: (path: string, choice: "mine-full" | "theirs-full") =>
     invoke<ConflictResolveResult>("svn_resolve_conflict", { path, choice }),
-  checkout: (url: string, dest: string) => invoke<string>("svn_checkout", { url, dest }),
+  checkout: (
+    url: string,
+    dest: string,
+    opts?: { revision?: string; depth?: string; ignoreExternals?: boolean },
+  ) =>
+    invoke<string>("svn_checkout", {
+      url,
+      dest,
+      revision: opts?.revision ?? null,
+      depth: opts?.depth ?? null,
+      ignoreExternals: opts?.ignoreExternals ?? false,
+    }),
   logStart: (query: LogQuery) => invoke<string>("log_start", { query }),
   logCancel: (jobId: string) => invoke<boolean>("log_cancel", { jobId }),
   fetchRevisionPaths: (target: string, revision: number) =>

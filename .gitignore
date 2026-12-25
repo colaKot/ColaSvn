@@ -8,3 +8,6 @@
 *.log
 /bin/icons/*.ico
 /bin/icons/colored/
+
+/bin/*.exe
+/bin/ColaSvnShellExt.dll

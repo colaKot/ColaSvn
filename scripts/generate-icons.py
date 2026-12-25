@@ -23,6 +23,7 @@ PUBLIC_ICONS = ROOT / "apps" / "desktop" / "public" / "icons"
 # 独立子目录：图标文件路径变化会绕开 Windows 资源管理器的旧图标缓存
 BIN_ICONS = ROOT / "bin" / "icons" / "colored2"
 BIN_BRAND = ROOT / "bin" / "icons" / "brand"
+# 右键菜单根图标已改为直接引用 ColaSvn.exe 内嵌图标（独立 .ico 路径每次右键约 1 秒延迟），不再生成 brand2
 ACTION_MASTER = ROOT / "assets" / "action-icons"
 for d in (BRAND_DIR, TAURI_ICONS, PUBLIC_ICONS, BIN_ICONS, BIN_BRAND, ACTION_MASTER):
     d.mkdir(parents=True, exist_ok=True)
@@ -108,6 +109,8 @@ def save_ico(img: Image.Image, path: pathlib.Path):
     base.resize((256, 256), Image.LANCZOS).save(path, format="ICO", sizes=ICO_SIZES)
 
 
+
+
 if not ICONS_ONLY:
     transparent_raw = make_transparent_logo()
     transparent_logo_1024 = square_logo(transparent_raw, 1024, 0.92)
@@ -129,7 +132,7 @@ if not ICONS_ONLY:
     transparent_logo_1024.resize((256, 256), Image.LANCZOS).save(PUBLIC_ICONS / "logo.png")
     tile_logo_1024.resize((128, 128), Image.LANCZOS).save(PUBLIC_ICONS / "logo-tile.png")
 
-    # Explorer root menu icon
+    # Explorer root menu icon（仅保留品牌主图标；菜单根图标直接用 exe 内嵌图标）
     save_ico(tile_logo_1024, BIN_BRAND / "logo.ico")
 
 # ---------------- operation icons ----------------
@@ -168,6 +171,7 @@ PALETTES: dict[str, dict[str, str]] = {
     "open": _palette("#DB2777", "#BE185D", "#9D174D", "#500724"),
     "settings": _palette("#64748B", "#475569", "#334155", "#0F172A"),
     "main": _palette("#334155", "#1E293B", "#0F172A", "#020617"),
+    "switch": _palette("#0F766E", "#115E59", "#134E4A", "#042F2E"),
 }
 
 ICONS: dict[str, str] = {
@@ -260,6 +264,13 @@ ICONS: dict[str, str] = {
   <circle cx="68" cy="72" r="6" fill="{SLATE}"/>
   <path d="M138 72h44" stroke="{SLATE}" stroke-width="9" stroke-linecap="round"/>
   <path d="M78 124h100M78 152h72M78 180h88" stroke="{SLATE}" stroke-width="12" stroke-linecap="round"/>
+""",
+    "switch": """
+  <path d="M88 66v124" stroke="{PAPER}" stroke-width="18" stroke-linecap="round"/>
+  <path d="M88 132c0-34 36-46 76-50" fill="none" stroke="{LIME}" stroke-width="18" stroke-linecap="round"/>
+  <circle cx="88" cy="54" r="21" fill="{PAPER}"/>
+  <circle cx="88" cy="204" r="21" fill="{LIME}"/>
+  <circle cx="178" cy="78" r="21" fill="{LIME}"/>
 """,
 }
 

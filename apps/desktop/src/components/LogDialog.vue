@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { api } from "../api";
+import { api, pickFolder } from "../api";
 import { tr } from "../i18n";
 import { LOG_STYLES, logStyle } from "../logStyles";
 import {
@@ -9,6 +9,7 @@ import {
   type LogEntry,
   type LogEventPayload,
   type LogQuery,
+  type MergeRevisionsResult,
   type RevisionPaths,
   type WorkingCopyInfo,
 } from "../types";
@@ -65,6 +66,18 @@ const revertNotice = ref<{
   conflicts: number;
   output: string;
 } | null>(null);
+
+/* ---------------- 合并修订到其他工作副本（svn merge -c） ---------------- */
+const mergeList = ref<LogEntry[]>([]);
+const mergeTarget = ref("");
+const mergeIgnoreAncestry = ref(false);
+const mergeIgnoreExternals = ref(false);
+const mergeBusy = ref(false);
+const mergeError = ref("");
+const mergeNotice = ref<MergeRevisionsResult | null>(null);
+const mergeSourceUrl = ref("");
+const mergePicking = ref(false);
+const mergeRecentTargets = ref<{ path: string; name: string }[]>([]);
 
 let unlisten: (() => void) | null = null;
 let pollTimer: number | null = null;
@@ -845,10 +858,140 @@ function openLogMenu(ev: MouseEvent, entry: LogEntry) {
     selectedRev.value = entry.revision;
   }
   logMenu.value = {
-    x: Math.max(8, Math.min(ev.clientX, window.innerWidth - 300)),
-    y: Math.max(8, Math.min(ev.clientY, window.innerHeight - 220)),
+    x: Math.max(8, Math.min(ev.clientX, window.innerWidth - 320)),
+    y: Math.max(8, Math.min(ev.clientY, window.innerHeight - 280)),
     entry,
   };
+}
+
+function normMergePathKey(p: string) {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+const mergeSourceLocalKey = computed(() =>
+  /^[a-z][a-z0-9+.-]*:\/\//i.test(props.target) ? "" : normMergePathKey(props.target),
+);
+
+const mergeTargetError = computed(() => {
+  if (!mergeList.value.length) return "";
+  const t = mergeTarget.value.trim();
+  if (!t) return "";
+  if (!/^([a-zA-Z]:[\\/]|\\\\)/.test(t)) return "合并目标必须是本机已检出的工作副本绝对路径。";
+  if (mergeSourceLocalKey.value && normMergePathKey(t) === mergeSourceLocalKey.value) {
+    return "目标就是当前日志所在的工作副本，请选择另一个工作副本作为目标。";
+  }
+  return "";
+});
+
+function loadMergeRecents() {
+  try {
+    const arr = JSON.parse(localStorage.getItem("colasvn.recents") || "[]");
+    mergeRecentTargets.value = Array.isArray(arr)
+      ? arr
+          .filter((r) => r && typeof r.path === "string" && r.path.trim())
+          .map((r) => ({ path: String(r.path), name: r.name || basename(String(r.path)) }))
+          .filter((r) => !mergeSourceLocalKey.value || normMergePathKey(r.path) !== mergeSourceLocalKey.value)
+          .slice(0, 6)
+      : [];
+  } catch {
+    mergeRecentTargets.value = [];
+  }
+}
+
+function askMergeTo(entry: LogEntry) {
+  logMenu.value = null;
+  if (mergeBusy.value) return;
+  mergeList.value =
+    selectedRevs.value.has(entry.revision) && selectedCount.value > 1
+      ? entries.value
+          .filter((e) => selectedRevs.value.has(e.revision))
+          .sort((a, b) => a.revision - b.revision)
+      : [entry];
+  mergeError.value = "";
+  mergeNotice.value = null;
+  mergeIgnoreAncestry.value = false;
+  mergeIgnoreExternals.value = false;
+  mergePicking.value = false;
+  const rawTarget = props.target.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget)) {
+    mergeSourceUrl.value = rawTarget.replace(/\/+$/, "");
+  } else if (rawTarget.startsWith("^/")) {
+    mergeSourceUrl.value = "";
+  } else {
+    mergeSourceUrl.value = (fileInfo.value?.url || "").replace(/\/+$/, "");
+    if (!mergeSourceUrl.value) {
+      api
+        .info(props.target)
+        .then((info) => {
+          if (mergeList.value.length && !mergeSourceUrl.value) {
+            mergeSourceUrl.value = (info.url || "").replace(/\/+$/, "");
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+  if (!mergeTarget.value || (mergeSourceLocalKey.value && normMergePathKey(mergeTarget.value) === mergeSourceLocalKey.value)) {
+    mergeTarget.value = "";
+  }
+  loadMergeRecents();
+}
+
+function closeMergeDialog() {
+  if (mergeBusy.value) return;
+  mergeList.value = [];
+  mergeError.value = "";
+}
+
+async function pickMergeTarget() {
+  if (mergeBusy.value || mergePicking.value) return;
+  mergePicking.value = true;
+  mergeError.value = "";
+  try {
+    const folder = await pickFolder();
+    if (folder) mergeTarget.value = folder;
+  } catch (e) {
+    mergeError.value = String(e);
+  } finally {
+    mergePicking.value = false;
+  }
+}
+
+async function confirmMergeTo() {
+  if (mergeBusy.value || !mergeList.value.length) return;
+  const target = mergeTarget.value.trim();
+  if (!target) {
+    mergeError.value = "请填写或选择合并目标工作副本目录。";
+    return;
+  }
+  if (mergeTargetError.value) {
+    mergeError.value = mergeTargetError.value;
+    return;
+  }
+  if (!/^([a-zA-Z]:[\\/]|\\\\)/.test(target)) {
+    mergeError.value = "合并目标必须是本机已检出的工作副本绝对路径，例如 D:\\wc\\我的项目。";
+    return;
+  }
+  const revisions = mergeList.value.map((e) => e.revision);
+  mergeBusy.value = true;
+  mergeError.value = "";
+  mergeNotice.value = null;
+  try {
+    const result = await api.mergeRevisions(props.target, target, revisions, {
+      ignoreAncestry: mergeIgnoreAncestry.value,
+      ignoreExternals: mergeIgnoreExternals.value,
+    });
+    mergeNotice.value = result;
+    mergeList.value = [];
+    try {
+      await api.notifyWorkingCopyChanged(target);
+    } catch {
+      /* 通知主界面刷新失败不影响合并结果 */
+    }
+  } catch (e) {
+    mergeError.value = String(e);
+  } finally {
+    mergeBusy.value = false;
+  }
 }
 
 function askRevertToRevision(entry: LogEntry) {
@@ -888,6 +1031,10 @@ async function confirmRevertToRevision() {
 }
 
 function handleDialogEscape() {
+  if (mergeList.value.length) {
+    closeMergeDialog();
+    return;
+  }
   if (revertRevision.value) {
     closeRevertConfirm();
     return;
@@ -901,7 +1048,9 @@ function handleDialogEscape() {
 
 function onWindowKeydown(ev: KeyboardEvent) {
   if (ev.key !== "Escape") return;
-  if (revertRevision.value) {
+  if (mergeList.value.length) {
+    closeMergeDialog();
+  } else if (revertRevision.value) {
     closeRevertConfirm();
   } else if (logMenu.value) {
     closeLogMenu();
@@ -1025,6 +1174,38 @@ onBeforeUnmount(() => {
         <button class="link-btn" @click="revertNotice = null">{{ tr("知道了", "Dismiss") }}</button>
       </div>
 
+      <div v-if="mergeError" class="revert-result bad">
+        <div class="revert-result-text">
+          <b>{{ tr("合并修订失败", "Merge revisions failed") }}</b>
+          <span>{{ mergeError }}</span>
+        </div>
+        <button class="link-btn" @click="mergeError = ''">{{ tr("关闭", "Close") }}</button>
+      </div>
+      <div
+        v-if="mergeNotice"
+        class="revert-result"
+        :class="{ conflict: mergeNotice.conflicts > 0 }"
+      >
+        <div class="revert-result-text">
+          <b v-if="mergeNotice.conflicts > 0">
+            {{ tr(`已合并 r${mergeNotice.revisions.map((r) => r).join(", r")}，但产生 ${mergeNotice.conflicts} 个冲突`, `Merged r${mergeNotice.revisions.join(", r")}, but ${mergeNotice.conflicts} conflicts occurred`) }}
+          </b>
+          <b v-else>{{ tr(`已将 r${mergeNotice.revisions.join(", r")} 合并到 ${basename(mergeNotice.target)}`, `Merged r${mergeNotice.revisions.join(", r")} into ${basename(mergeNotice.target)}`) }}</b>
+          <span v-if="mergeNotice.conflicts > 0">
+            {{ tr("合并结果只保存在目标工作副本本地，仓库未被直接修改；请到目标工作副本解决冲突文件后再提交。", "The merge is kept locally in the target working copy only; resolve conflicts there before committing.") }}
+          </span>
+          <span v-else>
+            {{ tr("合并结果只保存在目标工作副本的本地修改中，不会自动提交；请到目标工作副本检查差异后自行提交。", "The merge is saved as local changes in the target working copy; review and commit there yourself. Nothing was committed automatically.") }}
+          </span>
+          <span class="merge-notice-target" data-no-i18n :title="mergeNotice.target">{{ mergeNotice.target }}</span>
+          <details v-if="mergeNotice.output" class="revert-output">
+            <summary>{{ tr("查看 svn 输出", "Show svn output") }}</summary>
+            <pre>{{ mergeNotice.output }}</pre>
+          </details>
+        </div>
+        <button class="link-btn" @click="mergeNotice = null">{{ tr("知道了", "Dismiss") }}</button>
+      </div>
+
       <div class="log-body" :class="{ 'd-workbench': logStyle === 'd' }">
         <aside v-if="logStyle === 'd'" class="d-side">
           <div class="d-side-block">
@@ -1065,7 +1246,7 @@ onBeforeUnmount(() => {
               <button
                 class="rev-row"
                 :class="{ active: selectedRev === e.revision, selected: selectedRevs.has(e.revision) }"
-                :title="tr('单击选择 · Ctrl 单击多选 · Shift 单击连选 · 右键复制/还原', 'Click to select · Ctrl+click to multi-select · Shift+click for a range · Right-click to copy/revert')"
+                :title="tr('单击选择 · Ctrl 单击多选 · Shift 单击连选 · 右键复制/还原/合并', 'Click to select · Ctrl+click to multi-select · Shift+click for a range · Right-click to copy/revert/merge')"
                 @click="selectEntry(e, $event)"
                 @contextmenu.prevent="openLogMenu($event, e)"
               >
@@ -1276,10 +1457,104 @@ onBeforeUnmount(() => {
           <span>↶ {{ tr("还原到此版本…", "Revert to this revision…") }}</span>
           <em data-no-i18n>r{{ logMenu.entry.revision }}</em>
         </button>
+        <button
+          class="log-menu-btn"
+          :disabled="mergeBusy || revertBusy || copyBusy"
+          :title="selectedCount > 1 ? tr('把选中的多个修订合并到另一个本地工作副本（svn merge -c）', 'Merge the selected revisions into another local working copy (svn merge -c)') : tr('把这个修订的变更合并到另一个本地工作副本（svn merge -c）', 'Merge this revision into another local working copy (svn merge -c)')"
+          @click="askMergeTo(logMenu.entry)"
+        >
+          <span>⇄ {{ selectedCount > 1 ? tr("合并选中的修订到…", "Merge selected revisions to…") : tr("合并此修订到…", "Merge this revision to…") }}</span>
+          <em v-if="selectedCount > 1">{{ tr(`${selectedCount} 条`, `${selectedCount} revs`) }}</em>
+          <em v-else data-no-i18n>r{{ logMenu.entry.revision }}</em>
+        </button>
         <div class="log-menu-tip">
           {{ selectedCount > 1
-            ? tr(`已多选 ${selectedCount} 条：复制日志名/复制全部会包含全部选中修订；还原只支持单选。`, `${selectedCount} selected: copy includes all selected revisions; revert supports a single selection only.`)
-            : tr("复制日志名：修订号 + 提交说明；复制全部：修订号、作者、日期、提交说明与变更路径。", "Copy log name: revision + message. Copy all: revision, author, date, message and changed paths.") }}
+            ? tr(`已多选 ${selectedCount} 条：复制和合并会包含全部选中修订；还原只支持单选。`, `${selectedCount} selected: copy and merge include all selected revisions; revert supports a single selection only.`)
+            : tr("复制日志名：修订号 + 提交说明；复制全部：修订号、作者、日期、提交说明与变更路径；合并此修订到…：把该提交的变更应用到另一个工作副本（cherry-pick）。", "Copy log name: revision + message. Copy all: revision, author, date, message and changed paths. Merge to…: apply this commit's changes to another working copy (cherry-pick).") }}
+        </div>
+      </div>
+
+      <div v-if="mergeList.length" class="revert-mask" @mousedown.self="closeMergeDialog">
+        <div class="revert-card merge-card">
+          <div class="revert-head">
+            <h3>{{ tr("合并修订到其他工作副本", "Merge revisions to another working copy") }}</h3>
+            <span class="rev-pill" data-no-i18n>
+              {{ mergeList.length > 1 ? `r${mergeList[0].revision} … r${mergeList[mergeList.length - 1].revision}` : `r${mergeList[0].revision}` }}
+            </span>
+          </div>
+          <div class="merge-summary">
+            <div>
+              <span class="merge-k">{{ tr("来源 URL", "Source URL") }}</span>
+              <code data-no-i18n :title="mergeSourceUrl || props.target">{{ mergeSourceUrl || props.target }}</code>
+            </div>
+            <div>
+              <span class="merge-k">{{ tr("合并修订", "Revisions") }}</span>
+              <span class="merge-revs">
+                <b v-for="e in mergeList" :key="e.revision" data-no-i18n>r{{ e.revision }}</b>
+              </span>
+            </div>
+            <div>
+              <span class="merge-k">{{ tr("提交说明", "Message") }}</span>
+              <em data-no-i18n :title="mergeList[0].message">{{ firstLine(mergeList[0].message) || tr("（无提交说明）", "(no commit message)") }}</em>
+            </div>
+          </div>
+          <label class="merge-field">
+            <span>{{ tr("目标工作副本目录", "Target working copy") }} <small>{{ tr("必填 · 本机已检出的绝对路径", "required · local absolute path") }}</small></span>
+            <div class="merge-input-row">
+              <input
+                v-model="mergeTarget"
+                class="mono"
+                spellcheck="false"
+                :disabled="mergeBusy"
+                placeholder="例如 D:\gexuan\p4\release"
+                @input="mergeError = ''"
+                @keydown.enter.prevent="confirmMergeTo"
+              />
+              <button type="button" class="btn" :disabled="mergeBusy || mergePicking" @click="pickMergeTarget">
+                {{ tr("选择目录…", "Choose folder…") }}
+              </button>
+            </div>
+            <small v-if="mergeTargetError" class="merge-inline-err">{{ mergeTargetError }}</small>
+            <small v-else-if="!isRemoteTarget" class="merge-target-hint">
+              {{ tr("请选择与日志来源不同的另一个工作副本（例如目标分支的检出目录）。", "Choose a different working copy from the log source (e.g. the target branch checkout).") }}
+            </small>
+          </label>
+          <div v-if="mergeRecentTargets.length" class="merge-recent">
+            <span>{{ tr("最近工作副本", "Recent working copies") }}</span>
+            <button
+              v-for="r in mergeRecentTargets"
+              :key="r.path"
+              type="button"
+              class="merge-chip"
+              :class="{ active: mergeTarget.trim().toLowerCase() === r.path.trim().toLowerCase() }"
+              :disabled="mergeBusy"
+              :title="r.path"
+              @click="mergeTarget = r.path"
+            >
+              {{ r.name }}
+            </button>
+          </div>
+          <div class="merge-checks">
+            <label class="chk">
+              <input v-model="mergeIgnoreAncestry" type="checkbox" :disabled="mergeBusy" />
+              {{ tr("忽略祖先关系", "Ignore ancestry") }}
+            </label>
+            <label class="chk">
+              <input v-model="mergeIgnoreExternals" type="checkbox" :disabled="mergeBusy" />
+              {{ tr("忽略外部引用", "Ignore externals") }}
+            </label>
+          </div>
+          <p class="revert-warn">
+            {{ tr("只会把选中修订的变更应用到目标工作副本的本地文件，不会自动提交或改写仓库；如果目标已有本地修改，可能产生冲突，需要先到目标工作副本解决冲突再提交。", "Only applies the selected revisions' changes to the target working copy as local modifications; nothing is committed. Conflicts may occur if the target has local changes.") }}
+          </p>
+          <div v-if="mergeError" class="merge-error">{{ mergeError }}</div>
+          <div v-if="mergeBusy" class="revert-progress">{{ tr("正在执行 svn merge，请稍候…", "Running svn merge…") }}</div>
+          <div class="revert-actions">
+            <button class="btn" :disabled="mergeBusy" @click="closeMergeDialog">{{ tr("取消", "Cancel") }}</button>
+            <button class="btn primary" :disabled="mergeBusy || !mergeTarget.trim() || Boolean(mergeTargetError)" @click="confirmMergeTo">
+              {{ mergeBusy ? tr("合并中…", "Merging…") : tr("合并到目标工作副本", "Merge into target") }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1446,6 +1721,31 @@ onBeforeUnmount(() => {
 .revert-progress{font-size:11.5px;color:var(--accent-ink)}
 .revert-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .revert-actions .btn{height:32px;padding:0 14px;font-size:12.5px}
+.merge-card{width:min(560px,100%)}
+.merge-summary{display:flex;flex-direction:column;gap:5px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-raised);font-size:11.5px}
+.merge-summary>div{display:flex;align-items:baseline;gap:8px;min-width:0}
+.merge-k{flex:none;width:72px;color:var(--ink-muted);font-size:11px}
+.merge-summary code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);font-size:11px;color:var(--ink-soft);background:transparent;padding:0}
+.merge-summary em{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-style:normal;color:var(--ink-soft);font-size:11.5px}
+.merge-revs{display:flex;flex-wrap:wrap;gap:4px}
+.merge-revs b{font-family:var(--mono);font-size:10.5px;font-weight:700;color:var(--accent-ink);background:var(--accent-soft);border:1px solid var(--accent-line);padding:1px 6px;border-radius:999px}
+.merge-field{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:650;color:var(--ink-soft)}
+.merge-field small{font-weight:400;font-size:10.5px;color:var(--ink-faint);margin-left:4px}
+.merge-input-row{display:flex;gap:7px}
+.merge-input-row input{flex:1;min-width:0;height:32px;padding:0 9px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);font-size:11.5px;outline:none}
+.merge-input-row input:focus{border-color:var(--accent);box-shadow:var(--focus-ring)}
+.merge-input-row .btn{flex:none;white-space:nowrap}
+.merge-recent{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--ink-muted)}
+.merge-chip{border:1px solid var(--line);background:var(--surface);color:var(--ink-soft);border-radius:999px;padding:2px 9px;font-size:11px;cursor:pointer;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.merge-chip:hover:not(:disabled){border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent-ink)}
+.merge-chip.active{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent-ink);font-weight:650}
+.merge-checks{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.merge-checks .chk{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-soft);cursor:pointer}
+.merge-checks .chk input{accent-color:var(--accent);cursor:pointer}
+.merge-error{padding:8px 10px;border:1px solid var(--danger);border-radius:8px;background:var(--danger-bg);color:var(--danger-ink);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:130px;overflow:auto}
+.merge-notice-target{font-family:var(--mono);font-size:10.5px;opacity:.8;word-break:break-all}
+.merge-inline-err{font-weight:400;color:var(--danger-ink);font-size:11px;line-height:1.5}
+.merge-target-hint{font-weight:400;color:var(--ink-muted);font-size:11px;line-height:1.5}
 
 /* ===== Graphite & Cobalt modern log window ===== */
 .modal-mask{background:rgba(15,23,42,.45);backdrop-filter:blur(3px);padding:20px}

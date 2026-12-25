@@ -210,6 +210,42 @@ fn resolve_conflict_mine_full_and_theirs_full() {
 }
 
 #[test]
+fn property_only_directory_change_can_commit() {
+    let engine = match SvnCliEngine::discover() {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let (wc, _repo) = setup_repo(&engine);
+    let trunk = wc.join("trunk");
+    run_svn(
+        engine.svn_path(),
+        &["propset", "svn:ignore", "*.old", &trunk.to_string_lossy(), "--non-interactive"],
+    );
+    let entries = engine.status(&wc.to_string_lossy()).unwrap();
+    let prop_entry = entries
+        .iter()
+        .find(|e| same_path(&e.path, &trunk))
+        .expect("property-only directory should appear in status");
+    assert_eq!(prop_entry.kind, ChangeKind::Normal);
+    assert!(prop_entry.props_modified);
+    let res = engine
+        .commit(
+            &wc.to_string_lossy(),
+            &[trunk.to_string_lossy().to_string()],
+            "test: commit svn:ignore property change",
+            None,
+        )
+        .unwrap();
+    assert!(res.revision.is_some());
+    let remaining = engine.status(&wc.to_string_lossy()).unwrap();
+    assert!(
+        !remaining.iter().any(|e| same_path(&e.path, &trunk)),
+        "property change should be committed"
+    );
+    let _ = fs::remove_dir_all(wc.parent().unwrap());
+}
+
+#[test]
 fn ignored_items_toggle_and_repo_list() {
     let engine = match SvnCliEngine::discover() {
         Ok(e) => e,

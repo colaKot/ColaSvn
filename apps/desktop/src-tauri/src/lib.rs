@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use svn_app::{ShellAction, ShellActionKind};
 use svn_core::{
-    LogQuery, LogStreamEvent, RevertRevisionResult, StatusEntry, WorkingCopyInfo,
+    LogQuery, LogStreamEvent, MergeRevisionsResult, RevertRevisionResult, StatusEntry,
+    WorkingCopyInfo,
 };
 use svn_engine::{discover_svn_candidates, probe_svn_version, resolve_svn_path, SvnCliEngine};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -531,6 +532,30 @@ async fn svn_revert_to_revision(
 }
 
 #[tauri::command]
+async fn svn_merge_revisions(
+    state: State<'_, AppState>,
+    source: String,
+    target: String,
+    revisions: Vec<u64>,
+    ignore_ancestry: Option<bool>,
+    ignore_externals: Option<bool>,
+) -> Result<MergeRevisionsResult, String> {
+    let engine = engine_for(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.merge_revisions(
+            &source,
+            &target,
+            &revisions,
+            ignore_ancestry.unwrap_or(false),
+            ignore_externals.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务执行失败：{e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn svn_cleanup(state: State<'_, AppState>, root: String) -> Result<String, String> {
     let engine = engine_for(&state)?;
     tauri::async_runtime::spawn_blocking(move || engine.cleanup(&root))
@@ -566,12 +591,49 @@ async fn svn_checkout(
     state: State<'_, AppState>,
     url: String,
     dest: String,
+    revision: Option<String>,
+    depth: Option<String>,
+    ignore_externals: Option<bool>,
 ) -> Result<String, String> {
     let engine = engine_for(&state)?;
-    tauri::async_runtime::spawn_blocking(move || engine.checkout(&url, &dest))
-        .await
-        .map_err(|e| format!("任务执行失败：{e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.checkout(
+            &url,
+            &dest,
+            revision.as_deref(),
+            depth.as_deref(),
+            ignore_externals.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务执行失败：{e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn svn_switch(
+    state: State<'_, AppState>,
+    path: String,
+    url: String,
+    revision: Option<String>,
+    depth: Option<String>,
+    ignore_externals: Option<bool>,
+    ignore_ancestry: Option<bool>,
+) -> Result<String, String> {
+    let engine = engine_for(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.switch(
+            &path,
+            &url,
+            revision.as_deref(),
+            depth.as_deref(),
+            ignore_externals.unwrap_or(false),
+            ignore_ancestry.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务执行失败：{e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -920,16 +982,32 @@ mod shell_menu {
     const LEGACY_FILE: &str = r"Software\Classes\*\shell\RustSVN";
     const LEGACY_BG: &str = r"Software\Classes\Directory\Background\shell\RustSVN";
 
+    // 动态右键菜单 Shell 扩展（ColaSvnShellExt.dll）：按目录是否为 SVN 工作副本决定显示哪些项。
+    const SHELL_EXT_GUID: &str = "{9C6D1B6E-3F3B-4B8F-9C34-7A5E2E9A71D4}";
+    const SHELL_EXT_CLSID: &str =
+        r"Software\Classes\CLSID\{9C6D1B6E-3F3B-4B8F-9C34-7A5E2E9A71D4}";
+    const DIR_HANDLER: &str = r"Software\Classes\Directory\shellex\ContextMenuHandlers\ColaSvn";
+    const BG_HANDLER: &str =
+        r"Software\Classes\Directory\Background\shellex\ContextMenuHandlers\ColaSvn";
+    const DRIVE_HANDLER: &str = r"Software\Classes\Drive\shellex\ContextMenuHandlers\ColaSvn";
+
     pub fn status() -> ShellMenuStatus {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let installed = hkcu.open_subkey_with_flags(DIR_BASE, KEY_READ).is_ok();
+        let dir_installed = hkcu.open_subkey_with_flags(DIR_BASE, KEY_READ).is_ok();
+        let handler_installed = hkcu.open_subkey_with_flags(DIR_HANDLER, KEY_READ).is_ok();
+        let installed = dir_installed || handler_installed;
         let exe_path = if installed {
-            hkcu.open_subkey_with_flags(DIR_BASE, KEY_READ)
-                .ok()
-                .and_then(|k| {
-                    k.get_value::<String, _>("ColaSvnExe")
+            ["ColaSvnExe", "Icon"]
+                .iter()
+                .find_map(|name| {
+                    hkcu.open_subkey_with_flags(DIR_HANDLER, KEY_READ)
                         .ok()
-                        .or_else(|| k.get_value::<String, _>("Icon").ok())
+                        .and_then(|k| k.get_value::<String, _>(*name).ok())
+                        .or_else(|| {
+                            hkcu.open_subkey_with_flags(DIR_BASE, KEY_READ)
+                                .ok()
+                                .and_then(|k| k.get_value::<String, _>(*name).ok())
+                        })
                 })
         } else {
             None
@@ -941,6 +1019,37 @@ mod shell_menu {
                 .ok()
                 .map(|p| p.to_string_lossy().to_string()),
         }
+    }
+
+    fn register_shell_ext(hkcu: &RegKey, exe: &Path, dll: &Path) -> std::io::Result<()> {
+        // 改用动态 Shell 扩展后，清掉文件夹上的静态菜单，避免重复。
+        let _ = hkcu.delete_subkey_all(DIR_BASE);
+        let _ = hkcu.delete_subkey_all(BG_BASE);
+
+        let (clsid, _) = hkcu.create_subkey(SHELL_EXT_CLSID)?;
+        clsid.set_value("", &"ColaSvn Shell Extension")?;
+        let (inproc, _) = hkcu.create_subkey(format!(r"{SHELL_EXT_CLSID}\InprocServer32"))?;
+        inproc.set_value("", &"mscoree.dll")?;
+        inproc.set_value("ThreadingModel", &"Both")?;
+        inproc.set_value("Class", &"ColaSvnShellExt.ColaSvnContextMenu")?;
+        inproc.set_value(
+            "Assembly",
+            &"ColaSvnShellExt, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null",
+        )?;
+        let codebase = format!(
+            "file:///{}",
+            dll.to_string_lossy().replace('\\', "/")
+        );
+        inproc.set_value("CodeBase", &codebase)?;
+        inproc.set_value("RuntimeVersion", &"v4.0.30319")?;
+
+        let exe_str = exe.to_string_lossy().to_string();
+        for handler in [DIR_HANDLER, BG_HANDLER, DRIVE_HANDLER] {
+            let (key, _) = hkcu.create_subkey(handler)?;
+            key.set_value("", &SHELL_EXT_GUID)?;
+            key.set_value("ColaSvnExe", &exe_str)?;
+        }
+        Ok(())
     }
 
     fn command_value(exe: &Path, action: &str, arg: &str) -> String {
@@ -973,15 +1082,10 @@ mod shell_menu {
             }
             d.clone()
         });
-        let logo_ico = icons_dir
-            .as_ref()
-            .map(|d| {
-                let branded = d.join("brand").join("logo.ico");
-                if branded.is_file() { branded } else { d.join("logo.ico") }
-            })
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| exe.to_path_buf());
-        let logo_ico_str = logo_ico.to_string_lossy().to_string();
+        // 根图标直接引用 exe 内嵌的应用图标（与品牌 logo 相同）。
+        // 独立 .ico 路径每次右键都要重新解析图标，会出现约 1 秒延迟；
+        // exe 图标走资源管理器已有的文件图标缓存，可立即显示。
+        let logo_ico_str = exe_str.clone();
         root.set_value("MUIVerb", &"ColaSvn")?;
         root.set_value("Icon", &logo_ico_str)?;
         root.set_value("ColaSvnExe", &exe_str)?;
@@ -1018,21 +1122,29 @@ mod shell_menu {
         let _ = hkcu.delete_subkey_all(LEGACY_DIR);
         let _ = hkcu.delete_subkey_all(LEGACY_FILE);
         let _ = hkcu.delete_subkey_all(LEGACY_BG);
-        write_menu(
-            &hkcu,
-            DIR_BASE,
-            &exe,
-            &[
-                ("update", "更新", "%1"),
-                ("commit", "提交…", "%1"),
-                ("revert", "还原…", "%1"),
-                ("showlog", "日志", "%1"),
-                ("cleanup", "清理工作副本…", "%1"),
-                ("repobrowser", "仓库浏览", "%1"),
-                ("main", "主菜单", "%1"),
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+
+        let shell_ext = exe.parent().map(|p| p.join("ColaSvnShellExt.dll"));
+        let has_shell_ext = shell_ext.as_ref().map(|p| p.is_file()).unwrap_or(false);
+        if let Some(dll) = shell_ext.as_ref().filter(|_| has_shell_ext) {
+            register_shell_ext(&hkcu, &exe, dll).map_err(|e| e.to_string())?;
+        } else {
+            write_menu(
+                &hkcu,
+                DIR_BASE,
+                &exe,
+                &[
+                    ("update", "更新", "%1"),
+                    ("commit", "提交…", "%1"),
+                    ("revert", "还原…", "%1"),
+                    ("showlog", "日志", "%1"),
+                    ("switch", "切换分支 / 标签…", "%1"),
+                    ("cleanup", "清理工作副本…", "%1"),
+                    ("repobrowser", "仓库浏览", "%1"),
+                    ("main", "主菜单", "%1"),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         write_menu(
             &hkcu,
             FILE_BASE,
@@ -1049,21 +1161,24 @@ mod shell_menu {
             ],
         )
         .map_err(|e| e.to_string())?;
-        write_menu(
-            &hkcu,
-            BG_BASE,
-            &exe,
-            &[
-                ("update", "更新", "%V"),
-                ("commit", "提交…", "%V"),
-                ("revert", "还原…", "%V"),
-                ("showlog", "日志", "%V"),
-                ("cleanup", "清理工作副本…", "%V"),
-                ("repobrowser", "仓库浏览", "%V"),
-                ("main", "主菜单", "%V"),
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        if !has_shell_ext {
+            write_menu(
+                &hkcu,
+                BG_BASE,
+                &exe,
+                &[
+                    ("update", "更新", "%V"),
+                    ("commit", "提交…", "%V"),
+                    ("revert", "还原…", "%V"),
+                    ("showlog", "日志", "%V"),
+                    ("switch", "切换分支 / 标签…", "%V"),
+                    ("cleanup", "清理工作副本…", "%V"),
+                    ("repobrowser", "仓库浏览", "%V"),
+                    ("main", "主菜单", "%V"),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(status())
     }
 
@@ -1075,6 +1190,10 @@ mod shell_menu {
         let _ = hkcu.delete_subkey_all(LEGACY_DIR);
         let _ = hkcu.delete_subkey_all(LEGACY_FILE);
         let _ = hkcu.delete_subkey_all(LEGACY_BG);
+        let _ = hkcu.delete_subkey_all(DIR_HANDLER);
+        let _ = hkcu.delete_subkey_all(BG_HANDLER);
+        let _ = hkcu.delete_subkey_all(DRIVE_HANDLER);
+        let _ = hkcu.delete_subkey_all(SHELL_EXT_CLSID);
         Ok(status())
     }
 }
@@ -1118,9 +1237,7 @@ fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
 
 fn focus_main_window(app: &AppHandle) {
     if let Ok(window) = ensure_main_window(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        raise_task_window(&window);
     }
 }
 
@@ -1146,10 +1263,125 @@ fn open_settings_window(app: &AppHandle) {
     }
 }
 
+#[cfg(windows)]
+mod win_foreground {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
+        fn SetFocus(hwnd: Hwnd) -> Hwnd;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn AttachThreadInput(attach: u32, attach_to: u32, do_attach: i32) -> i32;
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    /// 强制把窗口提到最前台：恢复最小化、临时置顶再取消、必要时附加前台线程输入。
+    pub fn force_foreground(hwnd: *mut c_void) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            // 先临时置顶，确保窗口在 Z 序最上层，再附加前台线程输入并激活。
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            BringWindowToTop(hwnd);
+            let foreground = GetForegroundWindow();
+            let foreground_thread = if foreground.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+            };
+            let current_thread = GetCurrentThreadId();
+            let attached = foreground_thread != 0
+                && foreground_thread != current_thread
+                && AttachThreadInput(current_thread, foreground_thread, 1) != 0;
+            SetActiveWindow(hwnd);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            if attached {
+                AttachThreadInput(current_thread, foreground_thread, 0);
+            }
+        }
+    }
+}
+
+fn raise_task_window(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        win_foreground::force_foreground(hwnd.0 as *mut std::ffi::c_void);
+    }
+}
+
+/// 窗口刚创建时 Windows 可能还没完成显示，补几次聚焦确保它真的来到最前台。
+fn raise_task_window_deferred(app: &AppHandle, label: &str) {
+    let app_handle = app.clone();
+    let label = label.to_string();
+    std::thread::spawn(move || {
+        for delay in [60u64, 140, 280, 520] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let app_inner = app_handle.clone();
+            let label_inner = label.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                if let Some(window) = app_inner.get_webview_window(&label_inner) {
+                    raise_task_window(&window);
+                }
+            });
+        }
+    });
+}
+
 /// 在独立的小窗口中执行右键动作，不唤起主窗口（只有显式「主菜单」才打开主窗口）。
 fn open_task_window(app: &AppHandle, action: &ShellAction) -> Result<(), String> {
     let (key, title_zh, width, height, min_width, min_height) = match action.action {
-        ShellActionKind::Update => ("update", "更新", 780.0, 560.0, 620.0, 420.0),
+        ShellActionKind::Update => ("update", "更新", 840.0, 660.0, 660.0, 520.0),
         ShellActionKind::Commit => ("commit", "提交", 1060.0, 720.0, 860.0, 560.0),
         ShellActionKind::Revert => ("revert", "还原", 780.0, 560.0, 620.0, 440.0),
         ShellActionKind::ShowLog => ("log", "日志", 1220.0, 780.0, 900.0, 560.0),
@@ -1178,9 +1410,8 @@ fn open_task_window(app: &AppHandle, action: &ShellAction) -> Result<(), String>
         format!("task-{key}-{millis}-{}", std::process::id())
     };
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        raise_task_window(&existing);
+        raise_task_window_deferred(app, &label);
         return Ok(());
     }
     let url = format!("index.html?task={key}&path={}", url_encode(&action.path));
@@ -1189,7 +1420,7 @@ fn open_task_window(app: &AppHandle, action: &ShellAction) -> Result<(), String>
     } else {
         format!("{} - {} - ColaSvn", action.path, title_zh)
     };
-    WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(width, height)
         .min_inner_size(min_width, min_height)
@@ -1198,6 +1429,8 @@ fn open_task_window(app: &AppHandle, action: &ShellAction) -> Result<(), String>
         .focused(true)
         .build()
         .map_err(|e| e.to_string())?;
+    raise_task_window(&window);
+    raise_task_window_deferred(app, &label);
     Ok(())
 }
 
@@ -1331,10 +1564,12 @@ pub fn run() {
             svn_delete,
             svn_revert,
             svn_revert_to_revision,
+            svn_merge_revisions,
             svn_cleanup,
             svn_resolve,
             svn_resolve_conflict,
             svn_checkout,
+            svn_switch,
             log_start,
             log_cancel,
             fetch_revision_paths,

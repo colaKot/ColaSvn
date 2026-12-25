@@ -38,9 +38,12 @@ interface HiddenRule {
 const hiddenRules = ref<HiddenRule[]>([]);
 const hiddenOpen = ref(false);
 const rowMenu = ref<{ x: number; y: number; entry: StatusEntry; isFolder: boolean; parentDir: string } | null>(null);
+const pendingDelete = ref<{ entry: StatusEntry; isFolder: boolean } | null>(null);
+const deletingRow = ref(false);
+const deleteNotice = ref("");
 
-const COMMITTABLE_KINDS = ["modified", "added", "deleted", "replaced", "unversioned", "missing"];
-const DEFAULT_SELECTED_KINDS = ["modified", "added", "deleted", "replaced"];
+const COMMITTABLE_KINDS = ["modified", "added", "deleted", "replaced", "unversioned", "missing", "normal"];
+const DEFAULT_SELECTED_KINDS = ["modified", "added", "deleted", "replaced", "normal"];
 
 function isUnversioned(e: StatusEntry) {
   return kindKey(e.kind) === "unversioned";
@@ -107,7 +110,8 @@ function openRowMenu(ev: MouseEvent, e: StatusEntry) {
   const idx = rel.lastIndexOf("/");
   const parentDir = idx > 0 ? rel.slice(0, idx) : "";
   const maxX = Math.max(8, window.innerWidth - 284);
-  const maxY = Math.max(8, window.innerHeight - (e.conflicted ? 286 : 126));
+  const menuHeight = e.conflicted ? 320 : isUnversioned(e) ? 230 : 140;
+  const maxY = Math.max(8, window.innerHeight - menuHeight);
   rowMenu.value = {
     x: Math.min(ev.clientX, maxX),
     y: Math.min(ev.clientY, maxY),
@@ -160,6 +164,34 @@ function restoreHiddenRule(index: number) {
       if (DEFAULT_SELECTED_KINDS.includes(kindKey(e.kind))) next.add(e.path);
     }
     selected.value = next;
+  }
+}
+
+function askDeleteRow() {
+  const menu = rowMenu.value;
+  if (!menu || !isUnversioned(menu.entry)) return;
+  deleteNotice.value = "";
+  pendingDelete.value = { entry: menu.entry, isFolder: menu.isFolder };
+  closeRowMenu();
+}
+
+async function confirmDeleteRow() {
+  const target = pendingDelete.value;
+  if (!target || busy.value || deletingRow.value) return;
+  deletingRow.value = true;
+  errorText.value = "";
+  try {
+    await api.deleteLocalPath(props.root, target.entry.path);
+    const refreshed = await api.status(props.root, props.scope || null, false);
+    liveEntries.value = refreshed.entries;
+    selected.value = newSelectedPaths(refreshed.entries);
+    deleteNotice.value = `已从磁盘删除：${target.entry.relPath}`;
+    await api.notifyWorkingCopyChanged(props.root).catch(() => undefined);
+  } catch (err) {
+    errorText.value = `删除失败（${target.entry.relPath}）：${err}`;
+  } finally {
+    deletingRow.value = false;
+    pendingDelete.value = null;
   }
 }
 
@@ -289,15 +321,10 @@ function selectTab(tab: CommitTab) {
 }
 
 function useHistoryMessage(m: string) {
-  const matched = m.match(TAB_PREFIX_RE);
-  if (matched && (commitTabs as readonly string[]).includes(matched[1])) {
-    activeTab.value = matched[1] as CommitTab;
-    saveCommitTab(activeTab.value);
-    message.value = m;
-  } else {
-    message.value = m;
-    applyTabPrefix(activeTab.value);
-  }
+  // 历史消息前面的【开发/测试/策划/美术】不插入输入框；保留当前选中的分类前缀。
+  const body = m.replace(TAB_PREFIX_RE, "").trim();
+  message.value = body;
+  applyTabPrefix(activeTab.value);
 }
 
 function commitMessageBody() {
@@ -371,7 +398,13 @@ onMounted(() => {
 });
 
 function onDialogKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape" && rowMenu.value) {
+  if (e.key !== "Escape") return;
+  if (pendingDelete.value) {
+    e.stopPropagation();
+    if (!deletingRow.value) pendingDelete.value = null;
+    return;
+  }
+  if (rowMenu.value) {
     e.stopPropagation();
     closeRowMenu();
   }
@@ -532,6 +565,7 @@ const STATUS_ICON_PATHS: Record<string, string> = {
   unversioned: '<rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 3"/><path d="M9.8 9.5a2.3 2.3 0 1 1 3.6 1.9c-.8.5-1.4 1-1.4 2"/><circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none"/>',
   missing: '<path d="M12 3l10 18H2L12 3z"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/>',
   ignored: '<circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/>',
+  normal: '<path d="M4 6h16v12H4z"/><path d="M8 10h8M8 14h5"/>',
   external: '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5H5V6h5"/>',
   other: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
 };
@@ -559,7 +593,7 @@ function openCompareEntry(e: StatusEntry) {
 
 <template>
   <div class="modal-mask" :class="{ standalone }" @mousedown.self="emit('close')">
-    <section class="commit-dialog" @keydown.tab.prevent>
+    <section class="commit-dialog" :class="{ 'has-conflicts': conflicts.length > 0 }" @keydown.tab.prevent>
       <header class="dlg-head">
         <div>
           <span class="eyebrow">COMMIT</span>
@@ -596,6 +630,7 @@ function openCompareEntry(e: StatusEntry) {
         </div>
       </div>
       <div v-if="conflictNotice" class="conflict-notice">{{ conflictNotice }}</div>
+      <div v-if="deleteNotice" class="conflict-notice">{{ deleteNotice }}</div>
       <div v-if="errorText" class="error-box banner-error">{{ errorText }}</div>
 
       <div v-if="result" class="success-box">
@@ -667,6 +702,7 @@ function openCompareEntry(e: StatusEntry) {
                 <span class="path" :title="e.path">{{ e.relPath }}</span>
                 <small v-if="isUnversioned(e)" class="row-hint">勾选后提交时自动加入版本控制</small>
                 <small v-else-if="isMissing(e)" class="row-hint">{{ isDirectoryEntry(e) ? "文件夹已不在磁盘，勾选后只删除该文件夹及其子内容" : "文件已不在磁盘，勾选后只删除该文件" }}</small>
+                <small v-else-if="kindKey(e.kind) === 'normal'" class="row-hint">SVN 属性变更（如 svn:ignore 等排除规则），勾选后提交属性修改</small>
               </label>
               <div
                 v-for="e in nonEligible"
@@ -714,7 +750,7 @@ function openCompareEntry(e: StatusEntry) {
               </button>
             </div>
             <label for="commit-msg">提交说明 <small>必填</small></label>
-            <textarea id="commit-msg" v-model="message" :disabled="busy" rows="10" placeholder="说明这次提交改了什么，以及为什么。" @keydown.ctrl.enter.prevent="submit" @keydown.meta.enter.prevent="submit"></textarea>
+            <textarea id="commit-msg" v-model="message" :disabled="busy" rows="4" placeholder="说明这次提交改了什么，以及为什么。" @keydown.ctrl.enter.prevent="submit" @keydown.meta.enter.prevent="submit"></textarea>
             <div v-if="history.length" class="history">
               <span>历史消息</span>
               <button v-for="(m, i) in history" :key="i" class="hist-item" :disabled="busy" @click="useHistoryMessage(m)" :title="m">{{ m.split('\n')[0].slice(0, 42) }}</button>
@@ -726,7 +762,7 @@ function openCompareEntry(e: StatusEntry) {
                 <template v-else-if="phase === 'update'">② 正在先自动更新工作副本…</template>
                 <template v-else-if="phase === 'add'">③ 正在把未受控项加入版本控制…</template>
                 <template v-else-if="phase === 'commit'">④ 正在提交…</template>
-                <template v-else>提交前自动更新 · 未受控项自动加入 · 点「缺失」可勾选删除 · 右键可屏蔽 · Ctrl / Cmd + Enter 提交</template>
+                <template v-else>提交前自动更新 · 未受控项自动加入 · 点「缺失」可勾选删除 · 右键可屏蔽/删除 · Ctrl / Cmd + Enter 提交</template>
               </span>
               <div>
                 <button class="btn" :disabled="busy" @click="emit('close')">取消</button>
@@ -765,6 +801,11 @@ function openCompareEntry(e: StatusEntry) {
         </button>
         <div class="row-menu-sep"></div>
       </template>
+      <button v-if="isUnversioned(rowMenu.entry)" type="button" class="row-menu-btn danger" :disabled="busy || deletingRow" @click="askDeleteRow()">
+        <span>删除{{ rowMenu.isFolder ? "此文件夹" : "此文件" }}（从磁盘）…</span>
+        <code>{{ rowMenu.entry.relPath }}</code>
+      </button>
+      <div v-if="isUnversioned(rowMenu.entry)" class="row-menu-tip">未受控项：永久删除本地磁盘文件，不会提交到 SVN</div>
       <button type="button" class="row-menu-btn" @click="hideFromRow()">
         <span>屏蔽{{ rowMenu.isFolder ? "此文件夹" : "此文件" }}</span>
         <code>{{ rowMenu.entry.relPath }}</code>
@@ -775,14 +816,31 @@ function openCompareEntry(e: StatusEntry) {
       </button>
       <div class="row-menu-tip">屏蔽后该路径及其下全部文件不再出现在提交列表</div>
     </div>
+
+    <div v-if="pendingDelete" class="del-confirm-mask" @mousedown.self="deletingRow || (pendingDelete = null)">
+      <div class="del-confirm" role="alertdialog" aria-modal="true">
+        <b>永久删除{{ pendingDelete.isFolder ? "未受控文件夹" : "未受控文件" }}？</b>
+        <p>
+          将从磁盘永久删除「<code>{{ pendingDelete.entry.relPath }}</code>」。
+          <template v-if="pendingDelete.isFolder">该文件夹及其下全部内容会一起删除。</template>
+          此文件未纳入 SVN 版本控制，删除只影响本地磁盘、不会提交到 SVN，且不可恢复。
+        </p>
+        <div class="del-confirm-foot">
+          <button type="button" class="btn" :disabled="deletingRow" @click="pendingDelete = null">取消</button>
+          <button type="button" class="btn danger-btn" :disabled="deletingRow" @click="confirmDeleteRow">
+            {{ deletingRow ? "删除中…" : "永久删除" }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .modal-mask{position:fixed;inset:0;background:rgba(12,18,15,.55);display:grid;place-items:center;z-index:85;padding:22px}
 .commit-dialog{width:min(980px,100%);max-height:min(760px,100%);overflow:auto;background:var(--surface);border:1px solid var(--line-strong);box-shadow:0 30px 80px rgba(0,0,0,.35);color:var(--ink);display:flex;flex-direction:column;
-  --st-modified:#2563eb;--st-added:#15803d;--st-deleted:#991b1b;--st-replaced:#0ea5e9;--st-conflicted:#ff0000;--st-unversioned:#475569;--st-missing:#9f1239;--st-ignored:#6b7280;--st-external:#0e7490;--st-other:#475569}
-:global(body[data-theme="dark"]) .commit-dialog{--st-modified:#60a5fa;--st-added:#4ade80;--st-deleted:#f87171;--st-replaced:#38bdf8;--st-conflicted:#ff3b3b;--st-unversioned:#94a3b8;--st-missing:#fb7185;--st-ignored:#9ca3af;--st-external:#22d3ee;--st-other:#94a3b8}
+  --st-modified:#2563eb;--st-added:#15803d;--st-deleted:#991b1b;--st-replaced:#0ea5e9;--st-conflicted:#ff0000;--st-unversioned:#475569;--st-missing:#9f1239;--st-ignored:#6b7280;--st-normal:#7c3aed;--st-external:#0e7490;--st-other:#475569}
+:global(body[data-theme="dark"]) .commit-dialog{--st-modified:#60a5fa;--st-added:#4ade80;--st-deleted:#f87171;--st-replaced:#38bdf8;--st-conflicted:#ff3b3b;--st-unversioned:#94a3b8;--st-missing:#fb7185;--st-ignored:#9ca3af;--st-normal:#a78bfa;--st-external:#22d3ee;--st-other:#94a3b8}
 .dlg-head{display:flex;justify-content:space-between;align-items:flex-start;padding:18px 22px 14px;border-bottom:1px solid var(--line);flex:none}
 .eyebrow{font-size:10px;letter-spacing:.14em;color:var(--accent-ink);font-weight:700}
 .dlg-head h2{font-size:26px;line-height:1.15;margin-top:3px;font-family:var(--display);letter-spacing:-.01em}
@@ -844,6 +902,7 @@ function openCompareEntry(e: StatusEntry) {
 .st-cell.unversioned{color:var(--st-unversioned)}
 .st-cell.missing{color:var(--st-missing)}
 .st-cell.ignored{color:var(--st-ignored)}
+.st-cell.normal{color:var(--st-normal)}
 .st-cell.external{color:var(--st-external)}
 .file-row.muted .st-cell{opacity:.92}
 .file-row .path{font-family:var(--mono);font-size:12.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -926,17 +985,24 @@ textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
 .row-menu-btn code{font-size:10.5px}
 .row-menu-tip{padding:7px 10px 5px;font-size:10.5px;border-top-color:var(--line)}
 .empty-line{padding:40px 24px;color:var(--ink-muted);font-size:13px}
-.commit-message{padding:18px 22px 20px;gap:10px;min-width:0}
+.commit-message{padding:18px 22px 20px;gap:10px;min-width:0;min-height:0}
 .commit-tabs{display:flex;gap:6px;border-bottom:0;padding:0;flex-wrap:wrap}
 .commit-tab{height:30px;padding:0 11px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink-muted);font-size:12px;top:0}
 .commit-tab:hover{background:var(--surface-raised);color:var(--ink)}
 .commit-tab.active{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink);font-weight:650;box-shadow:none}
 .commit-message label{font-size:12.5px;font-weight:650;color:var(--ink-soft)}
 .commit-message label small{font-weight:400;color:var(--ink-faint);margin-left:4px}
-textarea{resize:vertical;padding:12px 13px;font-size:13.5px;line-height:1.7;border-radius:10px;border-color:var(--line);background:var(--surface);color:var(--ink);min-height:132px;flex:none}
+textarea{resize:vertical;padding:12px 13px;font-size:13.5px;line-height:1.7;border-radius:10px;border-color:var(--line);background:var(--surface);color:var(--ink);min-height:116px;flex:0 0 auto}
 textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ring)}
-.history{gap:5px;font-size:11.5px}
-.hist-item{padding:6px 9px;border-radius:8px;background:var(--surface-raised);border:1px solid var(--line);font-size:11.5px;color:var(--ink-soft)}
+.history{gap:5px;font-size:11.5px;flex:0 1 auto;min-height:0;max-height:170px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-right:2px}
+.history>span{flex:none}
+.history::-webkit-scrollbar{width:10px}
+.history::-webkit-scrollbar-track{background:transparent}
+.history::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:6px;border:3px solid transparent;background-clip:padding-box}
+.history::-webkit-scrollbar-thumb:hover{background:var(--ink-muted);border:3px solid transparent;background-clip:padding-box}
+.commit-dialog.has-conflicts textarea{min-height:116px}
+.commit-dialog.has-conflicts .history{max-height:96px;min-height:60px}
+.hist-item{padding:6px 9px;border-radius:8px;background:var(--surface-raised);border:1px solid var(--line);font-size:11.5px;color:var(--ink-soft);flex:none}
 .hist-item:hover{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink)}
 .error-box{padding:10px 12px;border-radius:9px;border-left:0;border:1px solid var(--danger);font-size:12px}
 .commit-foot{padding-top:10px;gap:12px}
@@ -969,4 +1035,15 @@ textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ri
 .row-menu-sep{height:1px;background:var(--line);margin:4px 4px}
 .row-menu-btn:disabled{opacity:.45;cursor:not-allowed}
 .row-menu-btn:disabled:hover{background:transparent;color:var(--ink)}
+.row-menu-btn.danger{color:var(--danger-ink)}
+.row-menu-btn.danger:hover{background:var(--danger-bg);color:var(--danger-ink)}
+.row-menu-btn.danger code{color:var(--danger-ink);opacity:.75}
+.del-confirm-mask{position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,.45);display:grid;place-items:center;padding:20px}
+.del-confirm{width:min(440px,100%);background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow-pop);padding:18px 20px;display:flex;flex-direction:column;gap:10px}
+.del-confirm b{font-size:14px}
+.del-confirm p{margin:0;font-size:12.5px;line-height:1.65;color:var(--ink-soft);word-break:break-word}
+.del-confirm p code{font-family:var(--mono);font-size:11.5px;color:var(--ink)}
+.del-confirm-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+.btn.danger-btn{background:var(--danger);border-color:var(--danger);color:#fff;font-weight:700}
+.btn.danger-btn:hover{filter:brightness(.94);color:#fff}
 </style>

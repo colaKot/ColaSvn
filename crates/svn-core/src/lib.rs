@@ -219,6 +219,21 @@ pub struct RevertRevisionResult {
     pub output: String,
 }
 
+/// 把指定修订（单个或多个，按 `-c` 变更集语义）合并到另一个工作副本的结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeRevisionsResult {
+    /// 实际参与合并的修订号（升序去重）。
+    pub revisions: Vec<u64>,
+    /// 合并来源 URL（已把本地路径解析为工作副本 URL）。
+    pub source_url: String,
+    /// 合并目标本地工作副本路径。
+    pub target: String,
+    /// 合并后目标范围内遗留的冲突条目数。
+    pub conflicts: usize,
+    pub output: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SvnPath {

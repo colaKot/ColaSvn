@@ -1,12 +1,17 @@
 [package]
 name = "colasvn"
-version = "0.1.0"
+version = "0.2.0"
 description = "ColaSvn desktop client"
 edition = "2021"
 
 [lib]
 name = "colasvn_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 由 tauri build 自动启用；手动 cargo build --release 时也要带上 --features custom-protocol，
+# 否则 Tauri 会按开发模式去加载 devUrl(http://localhost:1420) 而不是内嵌前端资源。
+custom-protocol = ["tauri/custom-protocol"]
 
 [[bin]]
 name = "colasvn"

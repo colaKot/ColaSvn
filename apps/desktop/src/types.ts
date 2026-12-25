@@ -178,6 +178,14 @@ export interface RevertRevisionResult {
   output: string;
 }
 
+export interface MergeRevisionsResult {
+  revisions: number[];
+  sourceUrl: string;
+  target: string;
+  conflicts: number;
+  output: string;
+}
+
 export interface CommitResult {
   revision: number | null;
   output: string;
@@ -257,6 +265,7 @@ export interface ShellAction {
     | "resolve"
     | "cleanup"
     | "checkout"
+    | "switch"
     | "settings"
     | "repo_browser"
     | "open"
@@ -311,6 +320,8 @@ export function kindLabel(kind: ChangeKind): string {
       return en ? "Ignored" : "已忽略";
     case "external":
       return en ? "External" : "外部";
+    case "normal":
+      return en ? "Property change" : "属性变更";
     default:
       return en ? "Other" : "其他";
   }
@@ -334,6 +345,8 @@ export function kindGlyph(kind: ChangeKind): string {
       return "R";
     case "ignored":
       return "I";
+    case "normal":
+      return "P";
     default:
       return "·";
   }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { api } from "../api";
 import { tr } from "../i18n";
 import CommitDialog from "./CommitDialog.vue";
@@ -39,11 +39,21 @@ const closeWindow = () => {
 const updateBusy = ref(task === "update");
 const updateResult = ref<UpdateResult | null>(null);
 const updateError = ref("");
+const updateNormalOpen = ref(false);
+const updateConflictsOpen = ref(true);
+const updateOtherOpen = ref(false);
+const updateConflicts = ref<StatusEntry[]>([]);
+const updateConflictsLoaded = ref(false);
+const updateConflictNotice = ref("");
+const updateConflictError = ref("");
+const resolvingConflict = ref<string | null>(null);
+let unlistenUpdateChanged: (() => void) | null = null;
 
-interface UpdateRow {
+interface ParsedUpdateRow {
+  code: string;
   action: string;
   path: string;
-  tone?: "ok" | "bad" | "muted";
+  tone: "ok" | "bad";
 }
 
 function updateActionLabel(code: string): string {
@@ -69,50 +79,107 @@ function updateActionLabel(code: string): string {
   }
 }
 
-const updateRows = computed<UpdateRow[]>(() => {
-  const rows: UpdateRow[] = [];
-  if (!updateBusy.value && !updateResult.value && !updateError.value) return rows;
-  rows.push({ action: tr("命令", "Command"), path: tr("更新", "Update"), tone: "muted" });
-  const url = info.value?.url;
-  rows.push({
-    action: updateBusy.value ? tr("正在更新", "Updating") : tr("更新目标", "Update target"),
-    path: url ? `${targetPath}  ←  ${url}` : targetPath,
-  });
-  const res = updateResult.value;
-  const raw = res?.output || "";
+const updateParsed = computed(() => {
+  const normal: ParsedUpdateRow[] = [];
+  const other: string[] = [];
+  const conflictLines: string[] = [];
+  const raw = updateResult.value?.output || "";
   for (const lineRaw of raw.split(/\r?\n/)) {
-    const line = lineRaw.trimEnd();
-    const trimmed = line.trim();
+    const trimmed = lineRaw.trim();
     if (!trimmed) continue;
     if (/^Updating '/i.test(trimmed)) continue;
     if (/^(Updated to|At) revision \d+/i.test(trimmed)) continue;
-    if (/^Summary of conflicts/i.test(trimmed)) {
-      rows.push({ action: tr("冲突", "Conflicts"), path: trimmed, tone: "bad" });
-      continue;
-    }
+    if (/^Summary of conflicts/i.test(trimmed)) continue;
     const m = trimmed.match(/^([A-Z]{1,2})\s+(.+)$/);
     if (m && ["A", "U", "D", "C", "G", "E", "R", "B"].includes(m[1])) {
-      rows.push({
+      if (m[1] === "C") {
+        conflictLines.push(m[2]);
+        continue;
+      }
+      normal.push({
+        code: m[1],
         action: updateActionLabel(m[1]),
         path: m[2],
-        tone: m[1] === "C" || m[1] === "B" ? "bad" : "ok",
+        tone: m[1] === "B" ? "bad" : "ok",
       });
       continue;
     }
-    rows.push({ action: tr("信息", "Info"), path: trimmed });
+    other.push(trimmed);
   }
-  if (res) {
-    const rev = res.revision;
-    const tail =
-      res.conflicts > 0
-        ? tr(`完成，但有 ${res.conflicts} 个冲突待处理`, `Completed with ${res.conflicts} conflicts`)
-        : rev
-          ? tr(`版本 r${rev}`, `At revision ${rev}`)
-          : tr("完成", "Done");
-    rows.push({ action: tr("完成", "Completed"), path: tail, tone: res.conflicts ? "bad" : "ok" });
-  }
-  return rows;
+  return { normal, other, conflictLines };
 });
+
+const updateNormalItems = computed(() => updateParsed.value.normal);
+const updateNormalGroups = computed(() => {
+  const order = ["U", "A", "D", "G", "R", "E", "B"];
+  const map = new Map<string, { code: string; label: string; count: number; tone: "ok" | "bad" }>();
+  for (const row of updateNormalItems.value) {
+    const current = map.get(row.code);
+    if (current) current.count += 1;
+    else map.set(row.code, { code: row.code, label: row.action, count: 1, tone: row.tone });
+  }
+  return order.filter((code) => map.has(code)).map((code) => map.get(code)!);
+});
+const updateBreakdown = computed(() =>
+  updateNormalGroups.value.map((g) => `${g.label} ${g.count}`).join(" · "),
+);
+const updateOtherLines = computed(() => updateParsed.value.other);
+
+const updateConflictCount = computed(() => {
+  if (updateConflictsLoaded.value) return updateConflicts.value.length;
+  return Math.max(updateResult.value?.conflicts || 0, updateConflicts.value.length);
+});
+
+function fallbackConflictEntries(): StatusEntry[] {
+  const root = (info.value?.root || targetPath || "").replace(/[\\/]+$/, "");
+  return updateParsed.value.conflictLines.map((rawPath) => {
+    const clean = rawPath.trim();
+    const isAbsolute = /^[a-zA-Z]:[\\/]/.test(clean) || clean.startsWith("\\\\") || clean.startsWith("/");
+    const full = isAbsolute ? clean : `${root}\\${clean.replace(/^[\\/]+/, "")}`;
+    const relPath = clean.replace(/\\/g, "/");
+    const name = relPath.split("/").filter(Boolean).pop() || relPath;
+    const idx = relPath.lastIndexOf("/");
+    return {
+      path: full,
+      relPath,
+      name,
+      dir: idx > 0 ? relPath.slice(0, idx) : "",
+      kind: "conflicted",
+      propsModified: false,
+      conflicted: true,
+      treeConflicted: false,
+      revision: null,
+    } as StatusEntry;
+  });
+}
+
+async function refreshUpdateConflicts() {
+  const root = info.value?.root || targetPath;
+  try {
+    const res = await api.status(root, targetPath, false);
+    if (res.info) info.value = res.info;
+    updateConflicts.value = res.entries.filter(
+      (e) => e.conflicted || e.treeConflicted || kindKey(e.kind) === "conflicted",
+    );
+  } catch {
+    if (!updateConflicts.value.length) updateConflicts.value = fallbackConflictEntries();
+  } finally {
+    updateConflictsLoaded.value = true;
+    if (updateConflicts.value.length) updateConflictsOpen.value = true;
+  }
+}
+
+/** 无冲突时自动展开“正常更新”，有冲突时只展开冲突、收起正常更新。 */
+function syncUpdateAutoExpand() {
+  const hasConflicts = updateConflicts.value.length > 0;
+  if (hasConflicts) {
+    updateConflictsOpen.value = true;
+    updateNormalOpen.value = false;
+  } else {
+    updateNormalOpen.value = updateNormalItems.value.length > 0;
+    updateConflictsOpen.value = false;
+  }
+}
 
 const updateTitle = computed(() => {
   if (updateError.value) return tr("更新失败", "Update Failed");
@@ -125,31 +192,109 @@ const updateSummary = computed(() => {
   if (updateError.value) return tr("更新失败", "Update failed");
   const res = updateResult.value;
   if (!res) return "";
-  if (res.conflicts > 0) {
-    return tr(`已完成 · ${res.conflicts} 个冲突待处理`, `Done · ${res.conflicts} conflicts need attention`);
+  const parts: string[] = [];
+  if (res.revision) parts.push(`r${res.revision}`);
+  const normalCount = updateNormalItems.value.length;
+  if (normalCount) parts.push(tr(`正常更新 ${normalCount} 项`, `${normalCount} items updated`));
+  const conflictCount = updateConflictCount.value;
+  if (conflictCount > 0) {
+    parts.push(tr(`冲突 ${conflictCount} 项待处理`, `${conflictCount} conflicts pending`));
+  } else if (res.conflicts > 0 && updateConflictsLoaded.value) {
+    parts.push(tr("冲突已全部解决", "All conflicts resolved"));
+  } else if (!normalCount) {
+    parts.push(tr("工作副本已是最新", "Working copy is up to date"));
+  } else {
+    parts.push(tr("无冲突", "No conflicts"));
   }
-  const count = (res.output || "")
-    .split(/\r?\n/)
-    .filter((l) => /^[A-Z]{1,2}\s+/.test(l.trim())).length;
-  return count > 0
-    ? tr(`已更新 ${count} 项`, `Updated ${count} items`)
-    : tr("工作副本已是最新", "Working copy is up to date");
+  return parts.join(" · ");
 });
 
 async function runUpdate() {
   updateBusy.value = true;
   updateError.value = "";
+  updateResult.value = null;
+  updateConflicts.value = [];
+  updateConflictsLoaded.value = false;
+  updateConflictNotice.value = "";
+  updateConflictError.value = "";
+  resolvingConflict.value = null;
+  updateNormalOpen.value = false;
+  updateConflictsOpen.value = true;
   try {
     info.value = await api.info(targetPath).catch(() => null);
     const res = await api.update(targetPath);
     updateResult.value = res;
     info.value = await api.info(targetPath).catch(() => info.value);
+    await refreshUpdateConflicts();
+    syncUpdateAutoExpand();
     await api.notifyWorkingCopyChanged(targetPath);
   } catch (e) {
     updateError.value = String(e);
+    updateConflictsLoaded.value = true;
   } finally {
     updateBusy.value = false;
   }
+}
+
+async function resolveUpdateConflict(entry: StatusEntry, choice: "mine-full" | "theirs-full") {
+  if (updateBusy.value || resolvingConflict.value) return;
+  resolvingConflict.value = entry.path;
+  updateConflictError.value = "";
+  updateConflictNotice.value = "";
+  try {
+    const res = await api.resolveConflict(entry.path, choice);
+    await refreshUpdateConflicts();
+    if (!updateConflicts.value.length) syncUpdateAutoExpand();
+    const name = entry.relPath || entry.name || entry.path;
+    const label = choice === "theirs-full" ? tr("SVN 上的版本", "SVN version") : tr("我的版本", "my version");
+    const backup = res.backupPath ? tr("；原文件已备份", "; original file backed up") : "";
+    updateConflictNotice.value = `${tr(`已用${label}解决冲突：${name}`, `Resolved with ${label}: ${name}`)}${backup}`;
+    await api.notifyWorkingCopyChanged(targetPath);
+  } catch (e) {
+    updateConflictError.value = `${tr("解决冲突失败", "Failed to resolve conflict")}（${entry.relPath || entry.name || entry.path}）：${e}`;
+    await refreshUpdateConflicts().catch(() => undefined);
+  } finally {
+    resolvingConflict.value = null;
+  }
+}
+
+async function resolveAllUpdateConflicts(choice: "mine-full" | "theirs-full") {
+  if (updateBusy.value || resolvingConflict.value) return;
+  const targets = updateConflicts.value.slice();
+  if (!targets.length) return;
+  resolvingConflict.value = "__batch__";
+  updateConflictError.value = "";
+  updateConflictNotice.value = "";
+  let ok = 0;
+  const failed: string[] = [];
+  for (const entry of targets) {
+    try {
+      await api.resolveConflict(entry.path, choice);
+      ok += 1;
+    } catch (e) {
+      failed.push(`${entry.relPath || entry.name || entry.path}（${e}）`);
+    }
+  }
+  await refreshUpdateConflicts().catch((e) => {
+    updateConflictError.value = String(e);
+  });
+  if (!updateConflicts.value.length) syncUpdateAutoExpand();
+  resolvingConflict.value = null;
+  if (ok) {
+    const label = choice === "theirs-full" ? tr("SVN 上的版本", "SVN version") : tr("我的版本", "my version");
+    updateConflictNotice.value =
+      tr(`已用${label}解决 ${ok} 个冲突`, `Resolved ${ok} conflicts with ${label}`) +
+      (failed.length ? tr(`，${failed.length} 个失败`, `, ${failed.length} failed`) : "");
+  }
+  if (failed.length) {
+    updateConflictError.value = `${tr("以下冲突解决失败：", "Failed to resolve:")}\n${failed.join("\n")}`;
+  }
+  await api.notifyWorkingCopyChanged(targetPath).catch(() => undefined);
+}
+
+function openUpdateMerge(entry: StatusEntry) {
+  if (updateBusy.value || resolvingConflict.value) return;
+  void api.openMergeWindow(entry.path);
 }
 
 /* ---------------- revert ---------------- */
@@ -376,7 +521,12 @@ onMounted(async () => {
     cleanupBusy.value = false;
     return;
   }
-  if (task === "update") await runUpdate();
+  if (task === "update") {
+    unlistenUpdateChanged = await api.onWorkingCopyChanged(() => {
+      if (!updateBusy.value && updateResult.value) void refreshUpdateConflicts();
+    });
+    await runUpdate();
+  }
   else if (task === "revert") await loadRevert();
   else if (task === "commit") await loadCommit();
   else if (task === "repobrowser") await loadRepoBrowser();
@@ -394,6 +544,10 @@ onMounted(async () => {
     errorText.value = tr(`未知操作：${task}`, `Unknown task: ${task}`);
   }
 });
+onBeforeUnmount(() => {
+  unlistenUpdateChanged?.();
+});
+
 </script>
 
 <template>
@@ -414,6 +568,7 @@ onMounted(async () => {
           <div class="tw-title-row">
             <h1>{{ updateTitle }}</h1>
             <span v-if="updateBusy" class="tw-spinner" aria-hidden="true"></span>
+            <span v-if="updateResult?.revision && !updateError" class="upd-rev">r{{ updateResult.revision }}</span>
           </div>
           <div class="tw-sub" data-no-i18n :title="targetPath">{{ targetPath }}</div>
           <div v-if="info?.url" class="tw-sub tw-url" data-no-i18n :title="info.url">{{ info.url }}</div>
@@ -424,31 +579,84 @@ onMounted(async () => {
         <b>{{ tr("更新失败", "Update failed") }}</b>
         <pre data-no-i18n>{{ updateError }}</pre>
       </div>
-      <div v-else class="tw-panel">
-        <div class="tw-table-wrap">
-          <table class="tw-table update-table">
-            <thead>
-              <tr>
-                <th class="c-act">{{ tr("动作", "Action") }}</th>
-                <th>{{ tr("路径", "Path") }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, i) in updateRows" :key="i" :class="row.tone ? `tone-${row.tone}` : ''">
-                <td class="c-act">{{ row.action }}</td>
-                <td class="path" data-no-i18n>{{ row.path }}</td>
-              </tr>
-              <tr v-if="updateBusy && updateRows.length <= 2" class="tone-muted">
-                <td class="c-act">{{ tr("等待", "Waiting") }}</td>
-                <td class="path">{{ tr("等待服务器响应…", "Waiting for server…") }}</td>
-              </tr>
-            </tbody>
-          </table>
+      <div v-else class="tw-panel upd-panel">
+        <div v-if="updateBusy && !updateResult" class="tw-state">
+          <span class="tw-spinner"></span>{{ tr("正在更新工作副本…", "Updating working copy…") }}
+        </div>
+        <div v-else class="upd-sections">
+          <section class="upd-card" :class="{ expanded: updateNormalOpen }">
+            <button type="button" class="upd-card-head" @click="updateNormalOpen = !updateNormalOpen">
+              <span class="upd-chev" :class="{ open: updateNormalOpen }">▸</span>
+              <span class="upd-card-title">{{ tr("正常更新", "Normal updates") }}</span>
+              <span class="upd-badge">{{ updateNormalItems.length }} {{ tr("项", "items") }}</span>
+              <span v-if="updateBreakdown" class="upd-breakdown">{{ updateBreakdown }}</span>
+              <span v-else class="upd-muted">{{ updateConflictCount > 0 || (updateResult && updateResult.conflicts > 0) ? tr("无正常更新", "No normal updates") : tr("工作副本已是最新", "Working copy is up to date") }}</span>
+            </button>
+            <div v-if="updateNormalOpen && updateNormalItems.length" class="upd-card-body">
+              <div v-for="(row, i) in updateNormalItems" :key="i" class="upd-row" :class="row.tone">
+                <span class="upd-row-act">{{ row.action }}</span>
+                <code :title="row.path">{{ row.path }}</code>
+              </div>
+            </div>
+          </section>
+
+          <section
+            v-if="updateConflictCount > 0 || updateConflicts.length || (updateResult && updateResult.conflicts > 0)"
+            class="upd-card conflict-card"
+            :class="{ expanded: updateConflictsOpen, resolved: updateConflictsLoaded && updateConflicts.length === 0 }"
+          >
+            <div class="upd-conflict-head">
+              <button type="button" class="upd-card-head upd-conflict-toggle" @click="updateConflictsOpen = !updateConflictsOpen">
+                <span class="upd-chev" :class="{ open: updateConflictsOpen }">▸</span>
+                <span class="upd-card-title">{{ tr("冲突", "Conflicts") }}</span>
+                <span class="upd-badge danger">{{ updateConflictCount }} {{ tr("项", "items") }}</span>
+                <span class="upd-conflict-hint">{{ tr("用它的 = SVN 上的版本；用我的 = 本地版本", "Theirs = SVN version; Mine = local version") }}</span>
+              </button>
+              <div v-if="updateConflicts.length" class="upd-batch">
+                <button type="button" class="upd-mini-btn theirs" :disabled="updateBusy || Boolean(resolvingConflict)" @click="resolveAllUpdateConflicts('theirs-full')">{{ tr("全部用 SVN 上的", "Use SVN for all") }}</button>
+                <button type="button" class="upd-mini-btn mine" :disabled="updateBusy || Boolean(resolvingConflict)" @click="resolveAllUpdateConflicts('mine-full')">{{ tr("全部用我的", "Use mine for all") }}</button>
+              </div>
+            </div>
+            <div v-if="updateConflictsOpen" class="upd-card-body conflict-body">
+              <div v-if="!updateConflictsLoaded && updateConflictCount > 0" class="upd-loading-line">
+                <span class="tw-spinner small"></span>{{ tr("正在读取冲突文件…", "Loading conflicted files…") }}
+              </div>
+              <div v-if="updateConflictNotice" class="upd-notice">{{ updateConflictNotice }}</div>
+              <div v-if="updateConflictError" class="upd-error">{{ updateConflictError }}</div>
+              <div v-for="c in updateConflicts" :key="c.path" class="upd-conflict-row">
+                <code :title="c.path">{{ c.relPath || c.name || c.path }}</code>
+                <div class="upd-conflict-actions">
+                  <button type="button" class="upd-mini-btn theirs" :disabled="updateBusy || Boolean(resolvingConflict)" @click="resolveUpdateConflict(c, 'theirs-full')">{{ resolvingConflict === c.path ? tr("处理中…", "Working…") : tr("用它的（SVN 上的）", "Use theirs (SVN)") }}</button>
+                  <button type="button" class="upd-mini-btn mine" :disabled="updateBusy || Boolean(resolvingConflict)" @click="resolveUpdateConflict(c, 'mine-full')">{{ tr("用我的", "Use mine") }}</button>
+                  <button type="button" class="upd-mini-btn merge" :disabled="updateBusy || Boolean(resolvingConflict)" @click="openUpdateMerge(c)">{{ tr("打开合并…", "Open merge…") }}</button>
+                </div>
+              </div>
+              <div v-if="updateConflictsLoaded && updateConflicts.length === 0" class="upd-all-resolved">{{ tr("冲突已全部解决", "All conflicts resolved") }}</div>
+            </div>
+          </section>
+
+          <section v-if="updateOtherLines.length" class="upd-card" :class="{ expanded: updateOtherOpen }">
+            <button type="button" class="upd-card-head" @click="updateOtherOpen = !updateOtherOpen">
+              <span class="upd-chev" :class="{ open: updateOtherOpen }">▸</span>
+              <span class="upd-card-title">{{ tr("其他信息", "Other output") }}</span>
+              <span class="upd-badge">{{ updateOtherLines.length }} {{ tr("项", "items") }}</span>
+            </button>
+            <div v-if="updateOtherOpen" class="upd-card-body">
+              <div v-for="(line, i) in updateOtherLines" :key="i" class="upd-row muted">
+                <code>{{ line }}</code>
+              </div>
+            </div>
+          </section>
+
+          <div v-if="updateResult && !updateNormalItems.length && updateConflictCount === 0" class="upd-empty-ok">
+            <b>{{ tr("工作副本已是最新", "Working copy is up to date") }}</b>
+            <span>{{ tr("没有文件需要更新，也没有冲突。", "No files needed updating and there are no conflicts.") }}</span>
+          </div>
         </div>
       </div>
 
       <footer class="tw-foot">
-        <div class="tw-summary" :class="{ bad: updateError || (updateResult && updateResult.conflicts > 0) }">
+        <div class="tw-summary" :class="{ bad: updateError || updateConflictCount > 0 }">
           <span v-if="updateBusy" class="tw-spinner small" aria-hidden="true"></span>
           {{ updateSummary }}
         </div>
@@ -1199,4 +1407,51 @@ onMounted(async () => {
 .tw-table tbody tr.checked td{background:var(--accent-soft)}
 .tw-spinner{border-color:var(--line-strong);border-top-color:var(--accent)}
 .diff-pre{font-size:12px;line-height:1.6}
+
+/* Update result collapsible sections */
+.upd-panel{padding:16px 20px;display:flex;flex-direction:column;min-height:0}
+.upd-sections{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:10px;padding-right:2px}
+.upd-card{border:1px solid var(--line);border-radius:12px;background:var(--surface);box-shadow:var(--shadow-sm);overflow:hidden;flex:none}
+.upd-card-head{width:100%;border:0;background:transparent;display:flex;align-items:center;gap:8px;padding:11px 14px;text-align:left;cursor:pointer;color:var(--ink);font-size:12.5px}
+.upd-card-head:hover{background:var(--surface-raised)}
+.upd-chev{display:inline-block;transition:transform .15s;color:var(--ink-muted);font-size:11px}
+.upd-chev.open{transform:rotate(90deg)}
+.upd-card-title{font-weight:700;color:var(--ink)}
+.upd-badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:var(--surface-sunken);color:var(--ink-soft);border:1px solid var(--line);white-space:nowrap}
+.upd-badge.danger{background:var(--danger-bg);border-color:var(--danger);color:var(--danger-ink)}
+.upd-breakdown{font-size:11.5px;color:var(--ink-muted);margin-left:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upd-muted{font-size:11.5px;color:var(--ink-faint)}
+.upd-card-body{border-top:1px solid var(--line);background:var(--surface);padding:4px 0;max-height:230px;overflow:auto}
+.upd-row{display:flex;align-items:center;gap:10px;padding:6px 14px;font-size:12px;border-bottom:1px solid var(--line)}
+.upd-row:last-child{border-bottom:0}
+.upd-row:hover{background:var(--surface-raised)}
+.upd-row-act{width:72px;flex:none;font-weight:650;font-size:11.5px;color:var(--ok-ink)}
+.upd-row.bad .upd-row-act{color:var(--danger-ink)}
+.upd-row code{font-family:var(--mono);font-size:11.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upd-row.muted code{color:var(--ink-muted)}
+.upd-card.conflict-card{border-color:color-mix(in srgb,var(--danger) 40%,var(--line))}
+.upd-card.conflict-card.resolved{border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}
+.upd-card.conflict-card.resolved .upd-badge.danger{background:var(--ok-bg);border-color:var(--ok);color:var(--ok-ink)}
+.upd-conflict-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-right:12px}
+.upd-conflict-toggle{flex:1;min-width:0;width:auto}
+.upd-conflict-hint{font-size:11.5px;color:var(--ink-muted);margin-left:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upd-batch{display:flex;gap:6px;flex:none;flex-wrap:wrap;padding:6px 0}
+.upd-mini-btn{height:26px;padding:0 9px;border:1px solid var(--line-strong);border-radius:7px;background:var(--surface);color:var(--ink-soft);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.upd-mini-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent-ink)}
+.upd-mini-btn:disabled{opacity:.45;cursor:not-allowed}
+.upd-mini-btn.theirs{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent-ink)}
+.upd-mini-btn.mine{border-color:color-mix(in srgb,var(--ok) 32%,var(--line));background:var(--ok-bg);color:var(--ok-ink)}
+.upd-mini-btn.merge{background:var(--surface-raised)}
+.upd-card-body.conflict-body{padding:8px 12px;max-height:245px}
+.upd-conflict-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 8px;border:1px solid color-mix(in srgb,var(--danger) 22%,var(--line));border-radius:8px;background:var(--surface-raised);margin-bottom:6px}
+.upd-conflict-row:last-child{margin-bottom:0}
+.upd-conflict-row code{font-family:var(--mono);font-size:11.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.upd-conflict-actions{display:flex;gap:5px;flex:none;flex-wrap:wrap;justify-content:flex-end}
+.upd-notice{padding:8px 10px;border:1px solid var(--ok);background:var(--ok-bg);color:var(--ok-ink);border-radius:8px;font-size:12px;margin-bottom:8px;line-height:1.5}
+.upd-error{padding:8px 10px;border:1px solid var(--danger);background:var(--danger-bg);color:var(--danger-ink);border-radius:8px;font-size:12px;white-space:pre-wrap;margin-bottom:8px;line-height:1.5}
+.upd-all-resolved{padding:10px;border:1px solid var(--ok);background:var(--ok-bg);color:var(--ok-ink);border-radius:8px;font-size:12px;font-weight:600;text-align:center}
+.upd-loading-line{display:flex;align-items:center;gap:7px;padding:8px 4px;font-size:12px;color:var(--ink-muted)}
+.upd-empty-ok{display:flex;flex-direction:column;align-items:center;gap:4px;padding:28px 16px;border:1px dashed var(--line-strong);border-radius:12px;color:var(--ink-muted);font-size:12px}
+.upd-empty-ok b{color:var(--ink-soft);font-size:13px}
+.upd-rev{margin-left:4px;font-family:var(--mono);font-size:11.5px;font-weight:600;color:var(--accent-ink);background:var(--accent-soft);border:1px solid var(--accent-line);border-radius:999px;padding:2px 8px}
 </style>

@@ -16,10 +16,13 @@ const props = defineProps<{
   startUrl: string;
   repoRoot: string;
   standalone?: boolean;
+  /** 传入后底部显示确认按钮（例如“检出此路径…”），点击时把当前目录 URL 通过 pick 事件抛出。 */
+  pickLabel?: string;
 }>();
 
 const emit = defineEmits<{
   (e: "close"): void;
+  (e: "pick", url: string): void;
 }>();
 
 const currentUrl = ref("");
@@ -354,6 +357,9 @@ onMounted(async () => {
           <button v-if="selectedEntry" class="link" @click="copySelectedUrl">
             {{ copied ? "已复制 URL" : "复制选中 URL" }}
           </button>
+          <button v-if="pickLabel" class="pick-btn" :disabled="!currentUrl" @click="emit('pick', currentUrl)">
+            {{ pickLabel }}
+          </button>
         </span>
       </footer>
     </section>
@@ -448,4 +454,7 @@ onMounted(async () => {
 .repo-state{font-size:13px;color:var(--ink-muted);gap:12px}
 .repo-foot{height:40px;padding:0 18px;background:var(--surface-raised);border-top-color:var(--line);font-size:11.5px;color:var(--ink-muted)}
 .link{font-size:12px;color:var(--accent-ink)}
+.pick-btn{height:28px;padding:0 12px;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:var(--on-accent);font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
+.pick-btn:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover)}
+.pick-btn:disabled{opacity:.45;cursor:not-allowed}
 </style>

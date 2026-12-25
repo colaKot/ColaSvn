@@ -425,7 +425,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "colasvn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2934,7 +2934,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "svn-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "svn-cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "svn-core",
@@ -2951,14 +2951,14 @@ dependencies = [
 
 [[package]]
 name = "svn-conflict"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "svn-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.23",
@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "svn-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quick-xml 0.31.0",
  "serde",

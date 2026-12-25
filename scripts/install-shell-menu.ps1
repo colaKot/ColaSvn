@@ -15,10 +15,19 @@ $legacy = @(
   "HKCU:\Software\Classes\Directory\Background\shell\RustSVN"
 )
 
+$guid = "{9C6D1B6E-3F3B-4B8F-9C34-7A5E2E9A71D4}"
+$handlers = @(
+  "HKCU:\Software\Classes\Directory\shellex\ContextMenuHandlers\ColaSvn",
+  "HKCU:\Software\Classes\Directory\Background\shellex\ContextMenuHandlers\ColaSvn",
+  "HKCU:\Software\Classes\Drive\shellex\ContextMenuHandlers\ColaSvn"
+)
 function Remove-ColaSvnMenu {
   foreach ($b in ($bases + $legacy)) {
     if (Test-Path -LiteralPath $b) { Remove-Item -LiteralPath $b -Recurse -Force }
   }
+  foreach ($h in $handlers) { if (Test-Path -LiteralPath $h) { Remove-Item -LiteralPath $h -Recurse -Force } }
+  $clsid = "HKCU:\Software\Classes\CLSID\$guid"
+  if (Test-Path -LiteralPath $clsid) { Remove-Item -LiteralPath $clsid -Recurse -Force }
   Write-Host "Removed ColaSvn Explorer context menu (HKCU only)."
 }
 
@@ -53,9 +62,8 @@ function Set-SubMenu {
     $candidate = Join-Path $iconsDir $name
     if (Test-Path -LiteralPath $candidate) { $actionIconsDir = $candidate; break }
   }
-  $brandLogo = Join-Path $iconsDir "brand\logo.ico"
-  $logoIco = if (Test-Path -LiteralPath $brandLogo) { $brandLogo } else { Join-Path $iconsDir "logo.ico" }
-  $rootIcon = if (Test-Path -LiteralPath $logoIco) { $logoIco } else { $Exe }
+  # 根图标直接使用 exe 内嵌图标：独立 .ico 路径每次右键都有约 1 秒延迟
+  $rootIcon = $Exe
   New-Item -Path $Base -Force | Out-Null
   Set-ItemProperty -LiteralPath $Base -Name "MUIVerb" -Value "ColaSvn"
   Set-ItemProperty -LiteralPath $Base -Name "Icon" -Value $rootIcon
@@ -82,15 +90,43 @@ function Set-SubMenu {
   }
 }
 
-Set-SubMenu -Base $bases[0] -Exe $ExePath -Verbs @(
+$shellExtDll = Join-Path (Split-Path -Parent $ExePath) "ColaSvnShellExt.dll"
+if (Test-Path -LiteralPath $shellExtDll) {
+  # 动态右键菜单 Shell 扩展：按目录是否为 SVN 工作副本决定显示哪些项
+  foreach ($b in @($bases[0], $bases[2])) {
+    if (Test-Path -LiteralPath $b) { Remove-Item -LiteralPath $b -Recurse -Force }
+  }
+  $clsid = "HKCU:\Software\Classes\CLSID\$guid"
+  New-Item -Path "$clsid\InprocServer32" -Force | Out-Null
+  Set-Item -LiteralPath $clsid -Value "ColaSvn Shell Extension"
+  Set-ItemProperty -LiteralPath "$clsid\InprocServer32" -Name "(Default)" -Value "mscoree.dll"
+  Set-ItemProperty -LiteralPath "$clsid\InprocServer32" -Name "ThreadingModel" -Value "Both"
+  Set-ItemProperty -LiteralPath "$clsid\InprocServer32" -Name "Class" -Value "ColaSvnShellExt.ColaSvnContextMenu"
+  Set-ItemProperty -LiteralPath "$clsid\InprocServer32" -Name "Assembly" -Value "ColaSvnShellExt, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"
+  Set-ItemProperty -LiteralPath "$clsid\InprocServer32" -Name "CodeBase" -Value ("file:///" + ($shellExtDll -replace '\\', '/'))
+  Set-ItemProperty -LiteralPath "$clsid\InprocServer32" -Name "RuntimeVersion" -Value "v4.0.30319"
+  foreach ($h in $handlers) {
+    $parent = Split-Path $h -Parent
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -Path $parent -Force | Out-Null }
+    if (Test-Path -LiteralPath $h) { Remove-Item -LiteralPath $h -Recurse -Force }
+    New-Item -Path $h -Force | Out-Null
+    Set-Item -LiteralPath $h -Value $guid
+    Set-ItemProperty -LiteralPath $h -Name "ColaSvnExe" -Value $ExePath
+  }
+  Write-Host "Installed ColaSvn dynamic context menu extension (shell-ext) -> $shellExtDll"
+} else {
+  Set-SubMenu -Base $bases[0] -Exe $ExePath -Verbs @(
+  @("checkout", "检出 / 迁出…", "%1", "checkout"),
   @("update", "更新", "%1", "update"),
   @("commit", "提交…", "%1", "commit"),
   @("revert", "还原…", "%1", "revert"),
   @("showlog", "日志", "%1", "showlog"),
+  @("switch", "切换分支 / 标签…", "%1", "switch"),
   @("cleanup", "清理工作副本…", "%1", "cleanup"),
   @("repobrowser", "仓库浏览", "%1", "repobrowser"),
   @("main", "主菜单", "%1", "main")
-)
+  )
+}
 Set-SubMenu -Base $bases[1] -Exe $ExePath -Verbs @(
   @("update", "更新", "%1", "update"),
   @("commit", "提交…", "%1", "commit"),
@@ -101,15 +137,19 @@ Set-SubMenu -Base $bases[1] -Exe $ExePath -Verbs @(
   @("resolve", "标记为解决", "%1", "resolve"),
   @("main", "主菜单", "%1", "main")
 )
+if (-not (Test-Path -LiteralPath $shellExtDll)) {
 Set-SubMenu -Base $bases[2] -Exe $ExePath -Verbs @(
+  @("checkout", "检出 / 迁出…", "%V", "checkout"),
   @("update", "更新", "%V", "update"),
   @("commit", "提交…", "%V", "commit"),
   @("revert", "还原…", "%V", "revert"),
   @("showlog", "日志", "%V", "showlog"),
+  @("switch", "切换分支 / 标签…", "%V", "switch"),
   @("cleanup", "清理工作副本…", "%V", "cleanup"),
   @("repobrowser", "仓库浏览", "%V", "repobrowser"),
   @("main", "主菜单", "%V", "main")
 )
+}
 
 Write-Host "Installed ColaSvn Explorer context menu -> $ExePath"
 Write-Host "On Windows 11 you may find it under 'Show more options'."

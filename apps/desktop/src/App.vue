@@ -5,6 +5,8 @@ import { locale, switchLanguage } from "./i18n";
 import { LOG_STYLES, logStyle, setLogStyle } from "./logStyles";
 import AppIcon from "./components/AppIcon.vue";
 import CommitDialog from "./components/CommitDialog.vue";
+import CheckoutDialog from "./components/CheckoutDialog.vue";
+import SwitchDialog from "./components/SwitchDialog.vue";
 import LogDialog from "./components/LogDialog.vue";
 import RepoBrowser from "./components/RepoBrowser.vue";
 import {
@@ -56,10 +58,12 @@ const diffModal = ref<{ path: string; text: string; loading: boolean; error: str
 const jobModal = ref<{ title: string; ok: boolean; output: string } | null>(null);
 const lastJob = ref<{ title: string; ok: boolean } | null>(null);
 const showCheckout = ref(false);
-const checkoutUrl = ref("");
-const checkoutDest = ref("");
-const checkoutBusy = ref(false);
-const checkoutError = ref("");
+const checkoutSeedUrl = ref("");
+const checkoutSeedDest = ref("");
+const showSwitch = ref(false);
+const switchDirtyCount = computed(
+  () => entries.value.filter((e) => kindKey(e.kind) !== "ignored").length,
+);
 const showSettings = ref(false);
 const showIgnored = ref(false);
 const svnPathInput = ref("");
@@ -121,6 +125,9 @@ const counts = computed(() => {
 });
 
 const conflictCount = computed(() => entries.value.filter((e) => e.conflicted).length);
+const commitEntryCount = computed(
+  () => entries.value.filter((e) => kindKey(e.kind) !== "ignored").length,
+);
 const selectedEntry = computed(
   () => entries.value.find((e) => e.path === selectedPath.value) || null,
 );
@@ -976,8 +983,18 @@ async function handleShellAction(action: ShellAction) {
       break;
     }
     case "checkout":
-      showCheckout.value = true;
+      openCheckout(undefined, path);
       break;
+    case "switch": {
+      const info = await api.info(path).catch(() => null);
+      if (!info || !info.root) {
+        notify("该目录不是 SVN 工作副本，无法切换分支；普通目录请使用「检出 / 迁出…」。", "err");
+        break;
+      }
+      await openPath(info.path || path, true);
+      if (current.value) openSwitch();
+      break;
+    }
     case "main":
       if (path) await openPath(path);
       break;
@@ -1071,24 +1088,35 @@ async function resetSvnPath() {
   }
 }
 
-async function doCheckout() {
-  if (!checkoutUrl.value.trim() || !checkoutDest.value.trim()) {
-    checkoutError.value = "仓库 URL 和检出目录都必须填写。";
+function openCheckout(url?: string, dest?: string) {
+  checkoutSeedUrl.value = (url || "").trim();
+  checkoutSeedDest.value = (dest || "").trim();
+  showCheckout.value = true;
+}
+
+function openSwitch() {
+  if (!current.value) {
+    notify("请先打开一个工作副本，再切换分支或标签。", "err");
     return;
   }
-  checkoutBusy.value = true;
-  checkoutError.value = "";
-  try {
-    const out = await api.checkout(checkoutUrl.value.trim(), checkoutDest.value.trim());
-    showCheckout.value = false;
-    notify("检出完成", "ok");
-    jobModal.value = { title: "检出完成", ok: true, output: out || "检出完成" };
-    await openPath(checkoutDest.value.trim());
-  } catch (e) {
-    checkoutError.value = String(e);
-  } finally {
-    checkoutBusy.value = false;
-  }
+  if (busyJob.value) return;
+  showSwitch.value = true;
+}
+
+async function onSwitchDone(result: { output: string; destinationUrl: string; previousUrl: string }) {
+  showSwitch.value = false;
+  notify(`已切换到 ${result.destinationUrl}`, "ok");
+  lastJob.value = { title: "切换分支/标签", ok: true };
+  jobModal.value = { title: "切换完成", ok: true, output: result.output || "切换完成" };
+  await refreshStatus();
+  await api.notifyWorkingCopyChanged(wcRoot.value || scanTarget.value).catch(() => undefined);
+}
+
+async function onCheckoutDone(result: { url: string; dest: string; output: string }) {
+  showCheckout.value = false;
+  notify("检出完成", "ok");
+  jobModal.value = { title: "检出完成", ok: true, output: result.output || "检出完成" };
+  await openPath(result.dest);
 }
 
 function statusClass(kind: ChangeKind): string {
@@ -1154,7 +1182,6 @@ function onKeydown(e: KeyboardEvent) {
     if (contextMenu.value) closeContext();
     else if (ignoreDialog.value && !ignoreDialog.value.busy) ignoreDialog.value = null;
     else if (showSettings.value) showSettings.value = false;
-    else if (showCheckout.value) showCheckout.value = false;
   }
 }
 
@@ -1238,7 +1265,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="side-tools">
-          <button class="side-tool" @click="showCheckout = true">
+          <button class="side-tool" @click="openCheckout()">
             <span><AppIcon class="op-ico ai-checkout" name="checkout" :size="15" />检出新的工作副本…</span>
           </button>
           <div class="shell-card">
@@ -1274,9 +1301,10 @@ onBeforeUnmount(() => {
                 <button class="cmd" @click="refreshStatus"><AppIcon class="op-ico ai-refresh" name="refresh" :size="15" />刷新</button>
                 <button class="cmd" :disabled="!shellState.installed" @click="installShell" title="重新注册右键菜单"><img class="op-ico op-ico-logo" src="/icons/logo-tile.png" alt="" />右键菜单</button>
                 <span class="spacer"></span>
+                <button class="cmd" :disabled="Boolean(busyJob)" title="把工作副本切换到其他分支或标签" @click="openSwitch()"><AppIcon class="op-ico ai-switch" name="branch" :size="15" />切换…</button>
                 <button class="cmd" :disabled="Boolean(busyJob)" @click="updatePath(scanTarget)"><AppIcon class="op-ico ai-update" name="update" :size="15" />更新</button>
-                <button class="cmd primary" :disabled="Boolean(busyJob) || !entries.length" @click="openCommit()">
-                  <AppIcon class="op-ico ai-commit" name="commit" :size="15" />提交 {{ entries.length }} 项…
+                <button class="cmd primary" :disabled="Boolean(busyJob) || !commitEntryCount" @click="openCommit()">
+                  <AppIcon class="op-ico ai-commit" name="commit" :size="15" />提交 {{ commitEntryCount }} 项…
                 </button>
               </div>
             </div>
@@ -1467,7 +1495,7 @@ onBeforeUnmount(() => {
 
                 <div class="meta-grid">
                   <div><span>路径</span><code :title="selectedEntry.path">{{ selectedEntry.relPath }}</code></div>
-                  <div><span>状态</span><b>{{ kindLabel(selectedEntry.kind) }}{{ selectedEntry.propsModified ? " · 属性变更" : "" }}{{ selectedEntry.treeConflicted ? " · 树冲突" : "" }}</b></div>
+                  <div><span>状态</span><b>{{ kindLabel(selectedEntry.kind) }}{{ selectedEntry.propsModified && kindKey(selectedEntry.kind) !== "normal" ? " · 属性变更" : "" }}{{ selectedEntry.treeConflicted ? " · 树冲突" : "" }}</b></div>
                   <div><span>基准版本</span><b>{{ selectedEntry.revision ? `r${selectedEntry.revision}` : "—" }}</b></div>
                 </div>
 
@@ -1533,7 +1561,7 @@ onBeforeUnmount(() => {
             <p>选择已经检出的文件夹，或者从资源管理器里右键工作副本文件夹 → ColaSvn。ColaSvn 会直接调用真实 <code>svn.exe</code> 读取状态、更新和提交。</p>
             <div class="welcome-actions">
               <button class="cmd primary" @click="openFolder"><AppIcon class="op-ico ai-open" name="open" :size="15" />打开工作副本…</button>
-              <button class="cmd" @click="showCheckout = true"><AppIcon class="op-ico ai-checkout" name="checkout" :size="15" />检出新的工作副本…</button>
+              <button class="cmd" @click="openCheckout()"><AppIcon class="op-ico ai-checkout" name="checkout" :size="15" />检出新的工作副本…</button>
               <button class="cmd" @click="showSettings = true"><AppIcon class="op-ico ai-settings" name="settings" :size="15" />配置 svn.exe</button>
             </div>
             <div class="welcome-cards">
@@ -1594,7 +1622,9 @@ onBeforeUnmount(() => {
       v-if="repoBrowser"
       :start-url="repoBrowser.startUrl"
       :repo-root="repoBrowser.repoRoot"
+      pick-label="检出此路径…"
       @close="repoBrowser = null"
+      @pick="(url) => { repoBrowser = null; openCheckout(url); }"
     />
 
     <CommitDialog
@@ -1638,18 +1668,22 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
-    <div v-if="showCheckout" class="modal-mask" @mousedown.self="showCheckout = false">
-      <section class="simple-modal checkout-modal">
-        <header><b>检出新的工作副本</b><button class="icon-btn" @click="showCheckout = false">✕</button></header>
-        <label>仓库 URL<input v-model="checkoutUrl" placeholder="例如 svn://192.168.1.10/acrc-client/trunk" /></label>
-        <label>检出目录<input v-model="checkoutDest" placeholder="例如 D:\wc\acrc-client" /></label>
-        <div v-if="checkoutError" class="banner error">{{ checkoutError }}</div>
-        <footer>
-          <button class="cmd" :disabled="checkoutBusy" @click="showCheckout = false">取消</button>
-          <button class="cmd primary" :disabled="checkoutBusy" @click="doCheckout">{{ checkoutBusy ? "检出中…" : "开始检出" }}</button>
-        </footer>
-      </section>
-    </div>
+    <SwitchDialog
+      v-if="showSwitch && current"
+      :root="current.root"
+      :dirty-count="switchDirtyCount"
+      @close="showSwitch = false"
+      @done="onSwitchDone"
+    />
+
+    <CheckoutDialog
+      v-if="showCheckout"
+      :initial-url="checkoutSeedUrl"
+      :initial-dest="checkoutSeedDest"
+      :default-root-url="current?.url || current?.repoRoot || ''"
+      @close="showCheckout = false"
+      @done="onCheckoutDone"
+    />
 
     <div v-if="ignoreDialog" class="modal-mask" @mousedown.self="!ignoreDialog.busy && (ignoreDialog = null)">
       <section class="simple-modal ignore-modal">
@@ -1958,10 +1992,6 @@ onBeforeUnmount(() => {
 .diff-modal-body pre,.job-modal pre{font-family:var(--mono);font-size:10.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word;color:var(--ink-soft);margin:0}
 .job-modal{width:min(780px,100%)}
 .job-modal pre{padding:14px 16px;overflow:auto;max-height:520px;background:var(--surface-raised);margin:0}
-.checkout-modal{width:min(560px,100%)}
-.checkout-modal label{display:flex;flex-direction:column;gap:5px;padding:10px 16px 0;font-size:11.5px;color:var(--ink-soft);font-weight:600}
-.checkout-modal input{height:32px;padding:0 9px;font-size:12px;font-weight:400;font-family:var(--mono)}
-.checkout-modal .banner{margin:10px 16px 0}
 .settings-modal{width:min(660px,100%)}
 .settings-block{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:7px}
 .settings-block>b{font-size:12.5px}
@@ -2180,8 +2210,6 @@ onBeforeUnmount(() => {
 .diff-modal-body{padding:12px 16px;background:var(--surface-raised)}
 .diff-modal-body pre,.job-modal pre{font-size:11.5px;line-height:1.65}
 .job-modal pre{padding:16px 18px;background:var(--surface-raised)}
-.checkout-modal label{padding:12px 18px 0;font-size:12px;color:var(--ink-soft);gap:6px}
-.checkout-modal input{height:34px;border-radius:8px;font-size:12px;padding:0 10px}
 .settings-modal{width:min(700px,100%)}
 .settings-block{padding:14px 18px;gap:8px;border-bottom-color:var(--line)}
 .settings-block>b{font-size:13px;font-weight:700}
@@ -2218,7 +2246,7 @@ onBeforeUnmount(() => {
 .toast.ok{border-color:var(--accent-line)}
 .toast.err{border-color:var(--danger);color:var(--danger-ink)}
 .op-ico{vertical-align:0}
-.ai-update{color:#2563eb}.ai-commit{color:#16a34a}.ai-log{color:#7c3aed}.ai-diff{color:#0891b2}.ai-revert{color:#ea580c}.ai-resolve{color:#e11d48}.ai-add{color:#0d9488}.ai-checkout{color:#4f46e5}.ai-cleanup{color:#d97706}.ai-repobrowser{color:#c026d3}.ai-refresh{color:#65a30d}.ai-open{color:#db2777}.ai-settings{color:#64748b}
+.ai-update{color:#2563eb}.ai-commit{color:#16a34a}.ai-log{color:#7c3aed}.ai-diff{color:#0891b2}.ai-revert{color:#ea580c}.ai-resolve{color:#e11d48}.ai-add{color:#0d9488}.ai-checkout{color:#4f46e5}.ai-cleanup{color:#d97706}.ai-repobrowser{color:#c026d3}.ai-refresh{color:#65a30d}.ai-open{color:#db2777}.ai-settings{color:#64748b}.ai-switch{color:#0e7490}
 
 /* ===== 已忽略项管理（新增忽略 / 取消忽略 / 手动规则） ===== */
 .filter-right{display:flex;align-items:center;gap:8px;flex:none}

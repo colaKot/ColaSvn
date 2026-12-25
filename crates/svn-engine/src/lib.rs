@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use svn_core::{
     ChangeKind, ChangedPath, CommitResult, DirAggregate, LogEntry, LogQuery, LogStreamEvent,
-    RepoEntry, RevertRevisionResult, RevisionPaths, StatusEntry, SvnError, SvnResult, UpdateResult,
-    WorkingCopyInfo, R1_PATH_PROTECTION_THRESHOLD,
+    MergeRevisionsResult, RepoEntry, RevertRevisionResult, RevisionPaths, StatusEntry, SvnError,
+    SvnResult, UpdateResult, WorkingCopyInfo, R1_PATH_PROTECTION_THRESHOLD,
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -894,6 +894,98 @@ impl SvnCliEngine {
         })
     }
 
+    /// 把日志中选中的修订（变更集）合并到另一个本地工作副本（TortoiseSVN 的「Merge revision(s) to…」语义）。
+    ///
+    /// 等价于 `svn merge -c r1,r2,... SOURCE_URL TARGET_WC`：只修改目标工作副本的本地内容，
+    /// 不会自动提交；目标有本地修改且与合并内容重叠时由 `--accept postpone` 留下冲突。
+    pub fn merge_revisions(
+        &self,
+        source: &str,
+        target: &str,
+        revisions: &[u64],
+        ignore_ancestry: bool,
+        ignore_externals: bool,
+    ) -> SvnResult<MergeRevisionsResult> {
+        let mut revs: Vec<u64> = revisions.iter().copied().filter(|r| *r > 0).collect();
+        revs.sort_unstable();
+        revs.dedup();
+        if revs.is_empty() {
+            return Err(SvnError::Other("没有可合并的有效修订号".into()));
+        }
+        let src = source.trim();
+        if src.is_empty() {
+            return Err(SvnError::Other("合并来源不能为空".into()));
+        }
+        let source_url = if src.contains("://") {
+            src.trim_end_matches('/').to_string()
+        } else {
+            // 本地路径 / ^/ 形式：解析成该工作副本或仓库路径对应的 URL。
+            let info = self.info(src).map_err(|e| {
+                SvnError::Other(format!("无法解析合并来源 {src} 的仓库 URL：{e}"))
+            })?;
+            info.url.trim_end_matches('/').to_string()
+        };
+        if source_url.is_empty() {
+            return Err(SvnError::Other("无法确定合并来源 URL".into()));
+        }
+
+        let t = absolute_path(target);
+        let ttext = t.to_string_lossy().to_string();
+        if !t.exists() {
+            return Err(SvnError::NotWorkingCopy(format!(
+                "合并目标必须是本地已检出的工作副本：{target}"
+            )));
+        }
+        let tinfo = self.info(&ttext).map_err(|_| {
+            SvnError::NotWorkingCopy(format!("合并目标不是工作副本：{target}"))
+        })?;
+        if tinfo.root.trim().is_empty() {
+            return Err(SvnError::NotWorkingCopy(format!(
+                "合并目标不是工作副本：{target}"
+            )));
+        }
+
+        let rev_list = revs
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut args: Vec<OsString> = vec![
+            OsString::from("merge"),
+            OsString::from("--non-interactive"),
+            OsString::from("--accept"),
+            OsString::from("postpone"),
+        ];
+        if ignore_ancestry {
+            args.push(OsString::from("--ignore-ancestry"));
+        }
+        if ignore_externals {
+            args.push(OsString::from("--ignore-externals"));
+        }
+        args.push(OsString::from("-c"));
+        args.push(OsString::from(rev_list));
+        args.push(OsString::from("--"));
+        args.push(OsString::from(source_url.clone()));
+        args.push(t.clone().into_os_string());
+        let output = self.run(&args)?;
+        let conflicts = self
+            .status(&ttext)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.conflicted || e.tree_conflicted)
+                    .count()
+            })
+            .unwrap_or(0);
+        Ok(MergeRevisionsResult {
+            revisions: revs,
+            source_url,
+            target: ttext,
+            conflicts,
+            output: output.trim().to_string(),
+        })
+    }
+
     pub fn cleanup(&self, root: &str) -> SvnResult<String> {
         let p = absolute_path(root);
         self.run(&[
@@ -1355,15 +1447,73 @@ impl SvnCliEngine {
         ])
     }
 
-    pub fn checkout(&self, url: &str, dest: &str) -> SvnResult<String> {
+    pub fn checkout(
+        &self,
+        url: &str,
+        dest: &str,
+        revision: Option<&str>,
+        depth: Option<&str>,
+        ignore_externals: bool,
+    ) -> SvnResult<String> {
         let p = absolute_path(dest);
-        self.run(&[
+        let mut args: Vec<OsString> = vec![
             OsString::from("checkout"),
             OsString::from("--non-interactive"),
-            OsString::from(url),
-            p.into_os_string(),
-        ])
-        .map(|s| s.trim().to_string())
+        ];
+        if let Some(rev) = revision.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(OsString::from("-r"));
+            args.push(OsString::from(rev));
+        }
+        if let Some(d) = depth.map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(d, "empty" | "files" | "immediates" | "infinity") {
+                args.push(OsString::from("--depth"));
+                args.push(OsString::from(d));
+            }
+        }
+        if ignore_externals {
+            args.push(OsString::from("--ignore-externals"));
+        }
+        args.push(OsString::from(url));
+        args.push(p.into_os_string());
+        self.run(&args).map(|s| s.trim().to_string())
+    }
+
+    /// 把工作副本切换到另一个分支/标签/路径（svn switch）。
+    pub fn switch(
+        &self,
+        path: &str,
+        url: &str,
+        revision: Option<&str>,
+        depth: Option<&str>,
+        ignore_externals: bool,
+        ignore_ancestry: bool,
+    ) -> SvnResult<String> {
+        let p = absolute_path(path);
+        let mut args: Vec<OsString> = vec![
+            OsString::from("switch"),
+            OsString::from("--non-interactive"),
+            OsString::from("--accept"),
+            OsString::from("postpone"),
+        ];
+        if let Some(rev) = revision.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(OsString::from("-r"));
+            args.push(OsString::from(rev));
+        }
+        if let Some(d) = depth.map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(d, "empty" | "files" | "immediates" | "infinity") {
+                args.push(OsString::from("--depth"));
+                args.push(OsString::from(d));
+            }
+        }
+        if ignore_externals {
+            args.push(OsString::from("--ignore-externals"));
+        }
+        if ignore_ancestry {
+            args.push(OsString::from("--ignore-ancestry"));
+        }
+        args.push(OsString::from(url.trim()));
+        args.push(p.into_os_string());
+        self.run(&args).map(|s| s.trim().to_string())
     }
 
     pub fn build_log_args(&self, query: &LogQuery) -> Vec<OsString> {
