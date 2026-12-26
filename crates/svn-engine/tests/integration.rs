@@ -707,3 +707,100 @@ fn deep_scan_lists_system_candidates() {
         "deep scan should find svn.exe outside bundled/common paths"
     );
 }
+
+#[test]
+fn tree_conflict_resolve_incoming_and_working() {
+    let engine = match SvnCliEngine::discover() {
+        Ok(e) => e,
+        Err(_) => {
+            eprintln!("svn.exe not found; skipping integration test");
+            return;
+        }
+    };
+    let (wc, repo) = setup_repo(&engine);
+    let svn = engine.svn_path();
+    let url = format!("file:///{}", repo.to_string_lossy().replace('\\', "/"));
+    let other = wc.parent().unwrap().join("other");
+    run_svn(svn, &["checkout", &url, &other.to_string_lossy(), "--non-interactive"]);
+    let trunk = wc.join("trunk");
+    let other_trunk = other.join("trunk");
+
+    // ===== 场景 1（对应线上真实情况）：本地未受控同名文件 vs 服务端新增 =====
+    let rel = "art/scene/UnversionedAdd.scene";
+    let other1 = other_trunk.join(rel);
+    fs::write(&other1, "v1\n").unwrap();
+    run_svn(svn, &["add", &other1.to_string_lossy(), "--non-interactive"]);
+    run_svn(svn, &["commit", &other_trunk.to_string_lossy(), "-m", "r2: add unversioned add", "--non-interactive", "--encoding", "UTF-8"]);
+    engine.update(&trunk.to_string_lossy()).unwrap();
+    let local1 = trunk.join(rel);
+    assert!(local1.is_file());
+    // 远端删除 -> 本地更新后文件消失
+    run_svn(svn, &["delete", &other1.to_string_lossy(), "--non-interactive"]);
+    run_svn(svn, &["commit", &other_trunk.to_string_lossy(), "-m", "r3: delete unversioned add", "--non-interactive", "--encoding", "UTF-8"]);
+    engine.update(&trunk.to_string_lossy()).unwrap();
+    assert!(!local1.exists());
+    // 本地放一个未受控同名文件
+    fs::write(&local1, "local unversioned content\n").unwrap();
+    // 远端重新新增（add）
+    run_svn(svn, &["update", &other_trunk.to_string_lossy(), "--non-interactive"]);
+    fs::write(&other1, "server new content\n").unwrap();
+    run_svn(svn, &["add", &other1.to_string_lossy(), "--non-interactive"]);
+    run_svn(svn, &["commit", &other_trunk.to_string_lossy(), "-m", "r4: add unversioned add again", "--non-interactive", "--encoding", "UTF-8"]);
+    // 本地更新 -> 树冲突
+    let upd = engine.update(&trunk.to_string_lossy()).unwrap();
+    assert!(upd.conflicts >= 1, "expected tree conflict, got {upd:?}");
+    let entries = engine.status(&trunk.to_string_lossy()).unwrap();
+    let entry = entries
+        .iter()
+        .find(|e| e.name == "UnversionedAdd.scene")
+        .expect("conflicted entry");
+    assert!(entry.tree_conflicted && entry.conflicted, "expected tree conflict entry, got {entry:?}");
+    let tc = engine.tree_conflict_info(&local1.to_string_lossy()).unwrap();
+    println!("tc1: reason={} action={} op={} rev={:?} desc={}", tc.reason, tc.action, tc.operation, tc.incoming_revision, tc.description);
+    assert_eq!(tc.reason, "unversioned");
+    assert_eq!(tc.action, "add");
+    assert_eq!(tc.incoming_revision, Some(4));
+    assert!(tc.local_file_exists);
+    // 旧方式对树冲突必然失败
+    assert!(engine.resolve_conflict(&local1.to_string_lossy(), "theirs-full").is_err());
+    // 采用服务端版本
+    let res = engine.resolve_tree_conflict(&local1.to_string_lossy(), "theirs").unwrap();
+    println!("resolved theirs: backup={:?} out={}", res.backup_path, res.output);
+    assert!(res.backup_path.as_deref().map(|p| Path::new(p).is_file()).unwrap_or(false));
+    assert_eq!(fs::read_to_string(&local1).unwrap(), "server new content\n");
+    let entries = engine.status(&trunk.to_string_lossy()).unwrap();
+    assert!(!entries.iter().any(|e| e.conflicted || e.tree_conflicted), "conflict should be cleared: {entries:?}");
+    if let Some(p) = res.backup_path.as_deref() {
+        let _ = fs::remove_file(p);
+    }
+
+    // ===== 场景 2：本地标记删除 + 未受控同名文件 vs 服务端替换，保留本地（working） =====
+    let scene = trunk.join("art/scene/RoleHeadItem.scene");
+    run_svn(svn, &["delete", &scene.to_string_lossy(), "--non-interactive"]);
+    fs::write(&scene, "keep local content\n").unwrap();
+    let other_scene = other_trunk.join("art/scene/RoleHeadItem.scene");
+    run_svn(svn, &["update", &other_trunk.to_string_lossy(), "--non-interactive"]);
+    run_svn(svn, &["delete", &other_scene.to_string_lossy(), "--non-interactive"]);
+    run_svn(svn, &["commit", &other_trunk.to_string_lossy(), "-m", "r5: delete role", "--non-interactive", "--encoding", "UTF-8"]);
+    run_svn(svn, &["update", &other_trunk.to_string_lossy(), "--non-interactive"]);
+    fs::write(&other_scene, "server role content\n").unwrap();
+    run_svn(svn, &["add", &other_scene.to_string_lossy(), "--non-interactive"]);
+    run_svn(svn, &["commit", &other_trunk.to_string_lossy(), "-m", "r6: re-add role", "--non-interactive", "--encoding", "UTF-8"]);
+    let upd2 = engine.update(&trunk.to_string_lossy()).unwrap();
+    assert!(upd2.conflicts >= 1, "expected tree conflict #2, got {upd2:?}");
+    let tc2 = engine.tree_conflict_info(&scene.to_string_lossy()).unwrap();
+    println!("tc2: reason={} action={} op={} rev={:?} desc={}", tc2.reason, tc2.action, tc2.operation, tc2.incoming_revision, tc2.description);
+    let res2 = engine.resolve_tree_conflict(&scene.to_string_lossy(), "working").unwrap();
+    println!("resolved working: out={}", res2.output);
+    assert!(res2.backup_path.is_none());
+    assert_eq!(fs::read_to_string(&scene).unwrap(), "keep local content\n");
+    let entries = engine.status(&trunk.to_string_lossy()).unwrap();
+    assert!(!entries.iter().any(|e| e.conflicted || e.tree_conflicted), "tree conflict should be cleared: {entries:?}");
+    let e2 = entries.iter().find(|e| e.name == "RoleHeadItem.scene").expect("RoleHeadItem entry after working resolve");
+    println!("entry2 after working resolve: kind={:?}", e2.kind);
+    assert_ne!(e2.kind, ChangeKind::Conflicted);
+    // 「保留本地」后本地文件内容保持不动，冲突已清除，可继续提交
+    assert_eq!(fs::read_to_string(&scene).unwrap(), "keep local content\n");
+
+    let _ = fs::remove_dir_all(wc.parent().unwrap());
+}

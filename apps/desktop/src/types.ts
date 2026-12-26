@@ -34,8 +34,23 @@ export interface StatusEntry {
   kind: ChangeKind;
   propsModified: boolean;
   conflicted: boolean;
-  treeConflicted: boolean;
+  treeConflicted?: boolean;
   revision: number | null;
+}
+
+export interface TreeConflictInfo {
+  path: string;
+  reason: string;
+  action: string;
+  operation: string;
+  incomingRevision: number | null;
+  localSummary: string;
+  incomingSummary: string;
+  description: string;
+  keepLocalNote: string;
+  acceptIncomingNote: string;
+  localFileExists: boolean;
+  localFileSize: number | null;
 }
 
 export interface StatusResponse {
@@ -253,6 +268,27 @@ export interface ShellMenuStatus {
   installed: boolean;
   exePath: string | null;
   currentExe: string | null;
+}
+
+export interface TapdConfig {
+  token: string;
+  workspace_id: string;
+  workspace_name: string;
+  username: string;
+}
+
+export interface TapdProject {
+  id: string;
+  name: string;
+}
+
+export interface TapdItem {
+  kind: "story" | "bug";
+  id: string;
+  title: string;
+  status: string;
+  owner: string;
+  iteration_id: string;
 }
 
 export interface ShellAction {

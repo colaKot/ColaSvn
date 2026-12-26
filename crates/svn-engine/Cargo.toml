@@ -8,3 +8,4 @@ svn-core = { path = "../svn-core" }
 svn-conflict = { path = "../svn-conflict" }
 quick-xml.workspace = true
 serde.workspace = true
+encoding_rs = "0.8"

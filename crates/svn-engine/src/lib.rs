@@ -78,6 +78,34 @@ pub struct ConflictResolveResult {
     pub output: String,
 }
 
+/// 树冲突（目录/文件增删层面的冲突）详情，来自 `svn info --xml` 的 `<tree-conflict>`。
+/// 树冲突不能用 `svn resolve --accept mine-full/theirs-full` 解决，界面需按这里的描述给出专属操作。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeConflictInfo {
+    pub path: String,
+    /// svn 原始 reason，如 unversioned / edited / deleted / missing / obstructed
+    pub reason: String,
+    /// svn 原始 action，如 add / delete / replace / modified
+    pub action: String,
+    /// svn 原始 operation，如 update / switch / merge
+    pub operation: String,
+    /// 服务端 incoming 版本号（如果有）
+    pub incoming_revision: Option<u64>,
+    /// 本地现状的中文说明
+    pub local_summary: String,
+    /// 服务端变更的中文说明
+    pub incoming_summary: String,
+    /// 一句话完整描述
+    pub description: String,
+    /// 「保留本地」的结果说明
+    pub keep_local_note: String,
+    /// 「采用 SVN 版本」的结果说明
+    pub accept_incoming_note: String,
+    pub local_file_exists: bool,
+    pub local_file_size: Option<u64>,
+}
+
 /// 某个路径被忽略的原因说明（只读查询，不修改任何东西）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,8 +186,8 @@ impl SvnCliEngine {
             .args(args)
             .output()
             .map_err(|e| SvnError::Other(format!("启动 svn.exe 失败：{e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = decode_svn_output(&output.stdout);
+        let stderr = decode_svn_output(&output.stderr);
         if !output.status.success() {
             let msg = format!("{}\n{}", stdout.trim(), stderr.trim())
                 .trim()
@@ -180,8 +208,8 @@ impl SvnCliEngine {
             .output()
             .map_err(|e| SvnError::Other(format!("启动 svn.exe 失败：{e}")))?;
         if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = decode_svn_output(&output.stdout);
+            let stderr = decode_svn_output(&output.stderr);
             let msg = format!("{}\n{}", stdout.trim(), stderr.trim())
                 .trim()
                 .to_string();
@@ -429,17 +457,34 @@ impl SvnCliEngine {
         ])
     }
 
-    pub fn add(&self, paths: &[String]) -> SvnResult<String> {
-        let mut args: Vec<OsString> = vec![
-            "add".into(),
-            "--parents".into(),
-            "--non-interactive".into(),
-            "--".into(),
-        ];
-        for p in paths {
-            args.push(absolute_path(p).into_os_string());
+    /// 批量路径命令（revert / add / delete 等）分块执行：
+    /// Windows 一次命令行上限约 32767 个字符，一次传上千个路径会报 os error 206（文件名或扩展名太长）。
+    /// 按路径长度把路径分块，多次执行同一条 svn 命令并合并输出。
+    fn run_paths_chunked(&self, head_args: &[&str], paths: &[PathBuf]) -> SvnResult<String> {
+        if paths.is_empty() {
+            return Ok(String::new());
         }
-        self.run(&args).map(|s| s.trim().to_string())
+        let head_len = head_args.iter().map(|s| s.len()).sum::<usize>() + 16;
+        let chunks = split_paths_for_cmdline(head_len, paths, MAX_CMDLINE_CHARS);
+        let mut outputs: Vec<String> = Vec::new();
+        for chunk in chunks {
+            let mut args: Vec<OsString> = head_args.iter().map(OsString::from).collect();
+            args.push(OsString::from("--"));
+            for idx in chunk {
+                args.push(paths[idx].as_os_str().to_os_string());
+            }
+            let out = self.run(&args)?;
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                outputs.push(trimmed.to_string());
+            }
+        }
+        Ok(outputs.join("\n"))
+    }
+
+    pub fn add(&self, paths: &[String]) -> SvnResult<String> {
+        let abs: Vec<PathBuf> = paths.iter().map(|p| absolute_path(p)).collect();
+        self.run_paths_chunked(&["add", "--parents", "--non-interactive"], &abs)
     }
 
     /// `svn add --force --parents`：把被忽略规则屏蔽的文件/文件夹强制加入版本控制。
@@ -447,17 +492,8 @@ impl SvnCliEngine {
         if paths.is_empty() {
             return Err(SvnError::Other("没有选中要加入版本控制的项".into()));
         }
-        let mut args: Vec<OsString> = vec![
-            "add".into(),
-            "--force".into(),
-            "--parents".into(),
-            "--non-interactive".into(),
-            "--".into(),
-        ];
-        for p in paths {
-            args.push(absolute_path(p).into_os_string());
-        }
-        self.run(&args).map(|s| s.trim().to_string())
+        let abs: Vec<PathBuf> = paths.iter().map(|p| absolute_path(p)).collect();
+        self.run_paths_chunked(&["add", "--force", "--parents", "--non-interactive"], &abs)
     }
 
     // ------------------------- svn:ignore / 全局忽略 -------------------------
@@ -477,8 +513,8 @@ impl SvnCliEngine {
             ])
             .output()
             .map_err(|e| SvnError::Other(format!("启动 svn.exe 失败：{e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = decode_svn_output(&output.stdout);
+        let stderr = decode_svn_output(&output.stderr);
         // 属性不存在时 svn 退出码为 1，但 --xml 仍会输出空的 <properties>；把它当作空规则列表。
         if output.status.success() || stderr.contains("W200017") {
             let value = parse_svn_ignore_property_xml(&stdout)?;
@@ -514,10 +550,10 @@ impl SvnCliEngine {
                 .output()
                 .map_err(|e| SvnError::Other(format!("启动 svn.exe 失败：{e}")))?;
             if out.status.success() {
-                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                return Ok(decode_svn_output(&out.stdout).trim().to_string());
             }
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = decode_svn_output(&out.stdout);
+            let stderr = decode_svn_output(&out.stderr);
             return Err(SvnError::CommandFailed(
                 format!("{}\n{}", stdout.trim(), stderr.trim())
                     .trim()
@@ -757,30 +793,16 @@ impl SvnCliEngine {
             }
             kept.push((key, abs));
         }
-        let mut args: Vec<OsString> = vec![
-            "delete".into(),
-            "--force".into(),
-            "--non-interactive".into(),
-            "--".into(),
-        ];
-        for (_, path) in kept {
-            args.push(path.into_os_string());
-        }
-        self.run(&args).map(|s| s.trim().to_string())
+        let kept_paths: Vec<PathBuf> = kept.into_iter().map(|(_, path)| path).collect();
+        self.run_paths_chunked(&["delete", "--force", "--non-interactive"], &kept_paths)
     }
 
     pub fn revert(&self, paths: &[String]) -> SvnResult<String> {
-        let mut args: Vec<OsString> = vec![
-            "revert".into(),
-            "--non-interactive".into(),
-            "--depth".into(),
-            "infinity".into(),
-            "--".into(),
-        ];
-        for p in paths {
-            args.push(absolute_path(p).into_os_string());
-        }
-        self.run(&args).map(|s| s.trim().to_string())
+        let abs: Vec<PathBuf> = paths.iter().map(|p| absolute_path(p)).collect();
+        self.run_paths_chunked(
+            &["revert", "--non-interactive", "--depth", "infinity"],
+            &abs,
+        )
     }
 
     /// 把目标工作副本项还原到指定修订（TortoiseSVN 的「还原到此版本」语义）。
@@ -1068,6 +1090,146 @@ impl SvnCliEngine {
             } else {
                 output
             },
+        })
+    }
+
+    /// 读取树冲突详情（只读，不修改工作副本）。
+    pub fn tree_conflict_info(&self, path: &str) -> SvnResult<TreeConflictInfo> {
+        let p = absolute_path(path);
+        let out = self.run(&[
+            OsString::from("info"),
+            OsString::from("--xml"),
+            OsString::from("--non-interactive"),
+            OsString::from("--"),
+            p.clone().into_os_string(),
+        ])?;
+        let raw = parse_tree_conflict(&out)
+            .ok_or_else(|| SvnError::Other(format!("该路径没有树冲突：{path}")))?;
+        let local_summary = tree_conflict_reason_cn(&raw.reason).to_string();
+        let incoming_summary = match raw.incoming_revision {
+            Some(rev) => format!("{}（r{rev}）", tree_conflict_action_cn(&raw.action)),
+            None => tree_conflict_action_cn(&raw.action).to_string(),
+        };
+        let description = format!("{local_summary}；{incoming_summary}");
+        let accept_incoming_note = if raw.action == "delete" {
+            "备份本地文件后按服务端删除处理：还原并更新，本地文件会被移除。".to_string()
+        } else {
+            format!("备份本地文件后还原并更新为服务端版本：{incoming_summary}。")
+        };
+        let keep_local_note = "保留本地当前状态（含本地修改/删除），仅清除冲突标记；提交时以本地状态为准。".to_string();
+        let local_file_exists = p.exists();
+        let local_file_size = if p.is_file() {
+            fs::metadata(&p).ok().map(|m| m.len())
+        } else {
+            None
+        };
+        Ok(TreeConflictInfo {
+            path: p.to_string_lossy().to_string(),
+            reason: raw.reason,
+            action: raw.action,
+            operation: raw.operation,
+            incoming_revision: raw.incoming_revision,
+            local_summary,
+            incoming_summary,
+            description,
+            keep_local_note,
+            accept_incoming_note,
+            local_file_exists,
+            local_file_size,
+        })
+    }
+
+    /// 解决树冲突（不能用 `--accept mine-full/theirs-full`）：
+    /// - `working`（保留本地）：`svn resolve --accept working` 只清除冲突标记，保留当前工作副本状态。
+    /// - `theirs`（采用 SVN 版本）：备份并移走本地同名文件/目录 → `svn revert` → `svn update`。
+    pub fn resolve_tree_conflict(&self, path: &str, choice: &str) -> SvnResult<ConflictResolveResult> {
+        let p = absolute_path(path);
+        let pstr = p.to_string_lossy().to_string();
+        let normalized = choice.trim().to_ascii_lowercase();
+        if matches!(normalized.as_str(), "working" | "mine" | "mine-full" | "local" | "keep-local") {
+            let out = self.resolve_with_accept(&pstr, "working")?;
+            let output = out.trim().to_string();
+            return Ok(ConflictResolveResult {
+                path: pstr,
+                choice: "working".into(),
+                backup_path: None,
+                output: if output.is_empty() {
+                    "已保留本地状态并清除树冲突".into()
+                } else {
+                    output
+                },
+            });
+        }
+        if !matches!(
+            normalized.as_str(),
+            "theirs" | "theirs-full" | "incoming" | "accept-incoming"
+        ) {
+            return Err(SvnError::Other(format!(
+                "不支持的树冲突解决方式：{choice}（仅支持 theirs / working）"
+            )));
+        }
+
+        // 1) 备份并移走本地同名文件/目录，避免阻塞后续 revert/update
+        let backup_path = backup_and_remove_local_path(&p)?;
+
+        // 2) 还原本地改动（清除树冲突和本地待删/新增状态）；个别场景 revert 会提示未受控，继续尝试 update
+        let revert_attempt = self.run(&[
+            OsString::from("revert"),
+            OsString::from("--non-interactive"),
+            OsString::from("--depth"),
+            OsString::from("empty"),
+            OsString::from("--"),
+            p.clone().into_os_string(),
+        ]);
+        let revert_out = match &revert_attempt {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => String::new(),
+        };
+
+        // 3) 更新拉取服务端版本（新增会拉下来，删除会移除，修改会更新为最新）
+        let update_out = self
+            .run(&[
+                OsString::from("update"),
+                OsString::from("--non-interactive"),
+                OsString::from("--accept"),
+                OsString::from("postpone"),
+                OsString::from("--"),
+                p.clone().into_os_string(),
+            ])?
+            .trim()
+            .to_string();
+
+        let still_conflicted = self
+            .status(&pstr)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .any(|e| same_file_path(&e.path, &p) && (e.conflicted || e.tree_conflicted))
+            })
+            .unwrap_or(false);
+        if still_conflicted {
+            let revert_err = revert_attempt
+                .err()
+                .map(|e| format!("（revert：{e}）"))
+                .unwrap_or_default();
+            return Err(SvnError::Other(format!(
+                "采用服务端版本后仍存在冲突：{pstr}{revert_err}"
+            )));
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if !revert_out.is_empty() {
+            parts.push(revert_out);
+        }
+        if !update_out.is_empty() {
+            parts.push(update_out);
+        }
+        parts.push("已采用服务端版本解决树冲突".into());
+        Ok(ConflictResolveResult {
+            path: pstr,
+            choice: "theirs".into(),
+            backup_path: backup_path.map(|b| b.to_string_lossy().to_string()),
+            output: parts.join("\n"),
         })
     }
 
@@ -1813,11 +1975,48 @@ pub fn probe_svn_version(path: &Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = decode_svn_output(&out.stdout).trim().to_string();
     if text.is_empty() {
         None
     } else {
         Some(text.lines().next().unwrap_or("").trim().to_string())
+    }
+}
+
+/// 单次 svn 命令行允许的路径参数总长度预算（Windows CreateProcess 上限约 32767 字符，留足余量）。
+const MAX_CMDLINE_CHARS: usize = 12000;
+
+/// 按命令行长度预算把路径列表切成多块，返回每块在 `paths` 中的下标。
+fn split_paths_for_cmdline(head_len: usize, paths: &[PathBuf], max_chars: usize) -> Vec<Vec<usize>> {
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_len = head_len;
+    for (idx, p) in paths.iter().enumerate() {
+        // 引号、空格占位：按字符数保守估算
+        let plen = p.as_os_str().len() + 3;
+        if !cur.is_empty() && cur_len + plen > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+            cur_len = head_len;
+        }
+        cur.push(idx);
+        cur_len += plen;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// `svn.exe` 的纯文本输出（update / commit / revert 等）在中文 Windows 上按本地代码页（GBK/CP936）编码，
+/// 不是 UTF-8；直接 `from_utf8_lossy` 会把中文路径和提示变成 ``。
+/// 先按 UTF-8 严格解码，失败再按 GB18030（兼容 GBK）解码。
+fn decode_svn_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
+            cow.into_owned()
+        }
     }
 }
 
@@ -2340,6 +2539,137 @@ fn parse_info(xml: &str) -> SvnResult<WorkingCopyInfo> {
             Some(last_changed_date)
         },
     })
+}
+
+struct ParsedTreeConflict {
+    reason: String,
+    action: String,
+    operation: String,
+    incoming_revision: Option<u64>,
+}
+
+/// 从 `svn info --xml` 里解析 `<tree-conflict>`（取第一个）以及 incoming 版本号（side="source-right"）。
+fn parse_tree_conflict(xml: &str) -> Option<ParsedTreeConflict> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut result: Option<ParsedTreeConflict> = None;
+    let mut in_tc = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = local_name(e.name().as_ref());
+                if name == "tree-conflict" {
+                    let a = attrs_map(&e);
+                    result = Some(ParsedTreeConflict {
+                        reason: a.get("reason").cloned().unwrap_or_default(),
+                        action: a.get("action").cloned().unwrap_or_default(),
+                        operation: a.get("operation").cloned().unwrap_or_default(),
+                        incoming_revision: None,
+                    });
+                    in_tc = true;
+                } else if name == "version" && in_tc {
+                    let a = attrs_map(&e);
+                    if a.get("side").map(|s| s == "source-right").unwrap_or(false) {
+                        if let Some(rev) = a.get("revision").and_then(|v| v.parse::<u64>().ok()) {
+                            if let Some(tc) = result.as_mut() {
+                                tc.incoming_revision = Some(rev);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if local_name(e.name().as_ref()) == "tree-conflict" {
+                    in_tc = false;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    result
+}
+
+fn tree_conflict_reason_cn(reason: &str) -> &'static str {
+    match reason {
+        "unversioned" => "本地存在同名未受控文件/目录",
+        "edited" => "本地已修改该文件",
+        "deleted" | "delete" => "本地已删除或标记删除了该文件",
+        "missing" => "本地文件缺失",
+        "added" => "本地新增了同名文件/目录",
+        "replaced" => "本地替换了该文件",
+        "obstructed" => "本地路径被其他文件/目录占用",
+        "tree-moved-away" | "moved-away" | "moved-away-edit" => "本地移走了该文件/目录",
+        "moved-here" => "本地移入了同名文件/目录",
+        _ => "本地状态与服务端变更冲突",
+    }
+}
+
+fn tree_conflict_action_cn(action: &str) -> &'static str {
+    match action {
+        "add" => "服务端新增了该文件",
+        "delete" => "服务端删除了该文件",
+        "replace" => "服务端替换了该文件",
+        "modified" | "edit" | "edited" => "服务端修改了该文件",
+        "moved-away" => "服务端移走了该文件",
+        "moved-here" => "服务端移入了该文件",
+        _ => "服务端变更了该文件",
+    }
+}
+
+fn backup_root_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ColaSvn")
+        .join("backups")
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> SvnResult<()> {
+    fs::create_dir_all(dst).map_err(|e| SvnError::Other(format!("创建备份目录失败：{e}")))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| SvnError::Other(format!("读取目录失败（{}）：{e}", src.display())))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| SvnError::Other(format!("备份文件失败：{e}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// 「采用 SVN 版本」解决树冲突前，把本地同名文件/目录备份到 `%LOCALAPPDATA%\ColaSvn\backups`
+/// 并从工作区移走（否则 revert/update 会被本地未受控文件挡住）。
+fn backup_and_remove_local_path(p: &Path) -> SvnResult<Option<PathBuf>> {
+    if !p.exists() && !p.is_symlink() {
+        return Ok(None);
+    }
+    let backup_root = backup_root_dir();
+    fs::create_dir_all(&backup_root)
+        .map_err(|e| SvnError::Other(format!("创建备份目录失败：{e}")))?;
+    let file_name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "item".into());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let backup = backup_root.join(format!("{stamp}-treeconflict-{file_name}.bak"));
+    if p.is_dir() {
+        copy_dir_recursive(p, &backup)?;
+        fs::remove_dir_all(p)
+            .map_err(|e| SvnError::Other(format!("移走本地目录失败：{e}")))?;
+    } else {
+        fs::copy(p, &backup).map_err(|e| SvnError::Other(format!("备份本地文件失败：{e}")))?;
+        fs::remove_file(p).map_err(|e| SvnError::Other(format!("移走本地文件失败：{e}")))?;
+    }
+    Ok(Some(backup))
 }
 
 fn apply_status_tag(
@@ -3014,4 +3344,48 @@ fn parse_log_string(xml: &str) -> SvnResult<Vec<LogEntry>> {
     let mut out = Vec::new();
     read_log_entries(Cursor::new(xml.as_bytes()), &cancel, |e| out.push(e))?;
     Ok(out)
+}
+#[cfg(test)]
+mod output_encoding_tests {
+    use super::decode_svn_output;
+
+    #[test]
+    fn decodes_gbk_plain_svn_output() {
+        // "周六" 的 GBK 字节（D6 DC C1 F9）：中文 Windows 下 svn update/info 纯文本输出就是这种编码
+        let line = b"Last Changed Date: 2026-12-26 11:46:29 +0800 (\xD6\xDC\xC1\xF9, 26 12\xD4\xC2 2026)";
+        let decoded = decode_svn_output(line);
+        assert!(decoded.contains("周六"), "decoded: {decoded}");
+        assert!(decoded.contains("12月"), "decoded: {decoded}");
+    }
+
+    #[test]
+    fn keeps_utf8_output_intact() {
+        let line = "已删除: F:/gexuan/p4/meishu/UI/图鉴.png".as_bytes();
+        assert_eq!(decode_svn_output(line), "已删除: F:/gexuan/p4/meishu/UI/图鉴.png");
+    }
+}
+
+#[cfg(test)]
+mod batch_path_chunk_tests {
+    use super::split_paths_for_cmdline;
+    use std::path::PathBuf;
+
+    #[test]
+    fn splits_long_path_lists_into_bounded_chunks() {
+        let paths: Vec<PathBuf> = (0..965)
+            .map(|i| PathBuf::from(format!("G:\\gexuan\\p3\\client\\bin\\res\\ui\\activeToken\\huoyuezhanling_{i}.png")))
+            .collect();
+        let head_len = 48;
+        let chunks = split_paths_for_cmdline(head_len, &paths, 12000);
+        assert!(chunks.len() > 3, "chunks={}", chunks.len());
+        let mut covered = 0usize;
+        for c in &chunks {
+            let len: usize = head_len + c.iter().map(|&i| paths[i].as_os_str().len() + 3).sum::<usize>();
+            assert!(len <= 12000 + head_len + 120, "chunk too long: {len}");
+            covered += c.len();
+        }
+        assert_eq!(covered, paths.len());
+        let flat: Vec<usize> = chunks.iter().flatten().copied().collect();
+        assert_eq!(flat, (0..965).collect::<Vec<_>>());
+    }
 }

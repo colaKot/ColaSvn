@@ -1,6 +1,6 @@
 [package]
 name = "colasvn"
-version = "0.2.0"
+version = "0.3.0"
 description = "ColaSvn desktop client"
 edition = "2021"
 
@@ -32,6 +32,7 @@ svn-app = { path = "../../../crates/svn-app" }
 svn-cache = { path = "../../../crates/svn-cache" }
 svn-conflict = { path = "../../../crates/svn-conflict" }
 uuid.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "http2", "system-proxy", "charset"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

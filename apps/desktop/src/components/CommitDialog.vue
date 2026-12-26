@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { api } from "../api";
 import { tr } from "../i18n";
-import { kindKey, kindLabel, type CommitResult, type StatusEntry } from "../types";
+import { kindKey, kindLabel, type CommitResult, type StatusEntry, type TapdConfig, type TapdItem, type TreeConflictInfo } from "../types";
 
 const props = defineProps<{
   root: string;
@@ -19,6 +19,7 @@ const emit = defineEmits<{
 
 const selected = ref<Set<string>>(new Set());
 const message = ref("");
+const commitMsgEl = ref<HTMLTextAreaElement | null>(null);
 const busy = ref(false);
 const phase = ref<"" | "update" | "delete" | "add" | "commit">("");
 const errorText = ref("");
@@ -206,8 +207,62 @@ function refreshAfterConflictResolve(resolvedPath?: string) {
       }
     }
     selected.value = next;
+    void loadTreeConflictInfos();
     return api.notifyWorkingCopyChanged(props.root).catch(() => undefined);
   });
+}
+
+/* ---------------- 树冲突详情与解决 ---------------- */
+const treeInfos = ref<Record<string, TreeConflictInfo>>({});
+
+async function loadTreeConflictInfos() {
+  const targets = visibleEntries.value.filter((e) => e.treeConflicted);
+  const paths = new Set(targets.map((t) => t.path));
+  const kept: Record<string, TreeConflictInfo> = {};
+  for (const [k, v] of Object.entries(treeInfos.value)) {
+    if (paths.has(k)) kept[k] = v;
+  }
+  treeInfos.value = kept;
+  await Promise.all(
+    targets.map(async (t) => {
+      try {
+        const info = await api.treeConflictInfo(t.path);
+        treeInfos.value = { ...treeInfos.value, [t.path]: info };
+      } catch {
+        /* 详情读取失败不阻塞解决 */
+      }
+    }),
+  );
+}
+
+function treeConflictDesc(entry: StatusEntry) {
+  return treeInfos.value[entry.path]?.description || "树冲突：本地文件状态与服务端变更冲突";
+}
+
+function openConflictDir(entry: StatusEntry) {
+  const p = entry.path;
+  const idx = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+  void api.openPath(idx > 0 ? p.slice(0, idx) : p);
+}
+
+async function resolveTreeConflictEntry(entry: StatusEntry, choice: "theirs" | "working") {
+  if (busy.value || resolvingConflict.value) return;
+  resolvingConflict.value = entry.path;
+  errorText.value = "";
+  conflictNotice.value = "";
+  closeRowMenu();
+  try {
+    const res = await api.resolveTreeConflict(entry.path, choice);
+    await refreshAfterConflictResolve(entry.path);
+    const label = choice === "theirs" ? "已采用 SVN 上的版本解决树冲突" : "已保留本地状态并清除树冲突";
+    const backupNote = res.backupPath ? "；原文件已备份" : "";
+    conflictNotice.value = `${label}：${entry.relPath}${backupNote}`;
+  } catch (err) {
+    errorText.value = `解决树冲突失败（${entry.relPath}）：${err}`;
+    await refreshAfterConflictResolve().catch(() => undefined);
+  } finally {
+    resolvingConflict.value = null;
+  }
 }
 
 async function resolveConflictEntry(entry: StatusEntry, choice: "mine-full" | "theirs-full") {
@@ -241,7 +296,11 @@ async function resolveAllConflicts(choice: "mine-full" | "theirs-full") {
   const failed: string[] = [];
   for (const entry of targets) {
     try {
-      await api.resolveConflict(entry.path, choice);
+      if (entry.treeConflicted) {
+        await api.resolveTreeConflict(entry.path, choice === "theirs-full" ? "theirs" : "working");
+      } else {
+        await api.resolveConflict(entry.path, choice);
+      }
       ok += 1;
     } catch (err) {
       failed.push(`${entry.relPath}（${err}）`);
@@ -342,6 +401,9 @@ const hiddenEntries = computed(() =>
   liveEntries.value.filter((e) => isHiddenEntry(e) || kindKey(e.kind) === "ignored"),
 );
 const conflicts = computed(() => visibleEntries.value.filter((e) => e.conflicted));
+/** 树冲突（文件/目录增删冲突）与内容冲突（文本/二进制/属性冲突）分开处理。 */
+const treeConflicts = computed(() => conflicts.value.filter((e) => e.treeConflicted));
+const contentConflicts = computed(() => conflicts.value.filter((e) => !e.treeConflicted));
 const eligible = computed(() => visibleEntries.value.filter((e) => isCommittable(e)));
 const nonEligible = computed(() =>
   visibleEntries.value.filter((e) => !isCommittable(e)),
@@ -374,6 +436,8 @@ function toggleAll() {
 
 onMounted(() => {
   loadHiddenRules();
+  void loadTapdConfig();
+  void loadTreeConflictInfos();
   activeTab.value = loadCommitTab();
   message.value = `【${activeTab.value}】`;
   const preset = props.preselect ? props.preselect.toLowerCase() : "";
@@ -399,6 +463,11 @@ onMounted(() => {
 
 function onDialogKeydown(e: KeyboardEvent) {
   if (e.key !== "Escape") return;
+  if (tapdOpen.value) {
+    e.stopPropagation();
+    closeTapdPicker();
+    return;
+  }
   if (pendingDelete.value) {
     e.stopPropagation();
     if (!deletingRow.value) pendingDelete.value = null;
@@ -413,6 +482,7 @@ function onDialogKeydown(e: KeyboardEvent) {
 onBeforeUnmount(() => {
   window.removeEventListener("click", closeRowMenu);
   window.removeEventListener("keydown", onDialogKeydown);
+  if (tapdSearchTimer !== null) window.clearTimeout(tapdSearchTimer);
 });
 
 function newSelectedPaths(nextEntries: StatusEntry[]) {
@@ -580,6 +650,10 @@ function formatKind(e: StatusEntry) {
 
 function openCompareEntry(e: StatusEntry) {
   if (busy.value) return;
+  if (e.treeConflicted) {
+    openConflictDir(e);
+    return;
+  }
   const k = kindKey(e.kind);
   if (e.conflicted || k === "conflicted") {
     void api.openMergeWindow(e.path);
@@ -588,6 +662,150 @@ function openCompareEntry(e: StatusEntry) {
   if (["modified", "added", "deleted", "replaced", "unversioned", "missing"].includes(k)) {
     void api.openCompareWindow(e.path);
   }
+}
+
+/* ---------------- TAPD 关联 ---------------- */
+const tapdCfg = ref<TapdConfig | null>(null);
+const tapdOpen = ref(false);
+const tapdTab = ref<"todo" | "story" | "bug">("todo");
+const tapdQuery = ref("");
+const tapdLoading = ref(false);
+const tapdError = ref("");
+const tapdItems = ref<TapdItem[]>([]);
+const tapdPicked = ref<Map<string, TapdItem>>(new Map());
+const tapdPickedList = computed(() => [...tapdPicked.value.values()]);
+const tapdNotice = ref("");
+/** 只有设置里填过 TAPD 个人访问令牌，提交窗口才显示「TAPD 关联」按钮。 */
+const tapdEnabled = computed(() => Boolean(tapdCfg.value?.token.trim()));
+let tapdSearchTimer: number | null = null;
+
+async function loadTapdConfig() {
+  try {
+    tapdCfg.value = await api.tapdGetConfig();
+  } catch {
+    tapdCfg.value = null;
+  }
+}
+
+function tapdKey(item: TapdItem) {
+  return `${item.kind}:${item.id}`;
+}
+
+function tapdKindLabel(item: TapdItem) {
+  return item.kind === "bug" ? "缺陷" : "需求";
+}
+
+function tapdMarker(item: TapdItem) {
+  return item.kind === "bug" ? "--bug" : "--story";
+}
+
+function isTapdPicked(item: TapdItem) {
+  return tapdPicked.value.has(tapdKey(item));
+}
+
+function toggleTapdPick(item: TapdItem) {
+  const next = new Map(tapdPicked.value);
+  const key = tapdKey(item);
+  if (next.has(key)) next.delete(key);
+  else next.set(key, item);
+  tapdPicked.value = next;
+}
+
+async function loadTapdItems() {
+  const cfg = tapdCfg.value;
+  if (!cfg || !cfg.token.trim() || !cfg.workspace_id.trim()) return;
+  tapdLoading.value = true;
+  tapdError.value = "";
+  try {
+    if (tapdTab.value === "todo") {
+      tapdItems.value = await api.tapdMyItems(cfg.workspace_id, cfg.username || "");
+    } else {
+      tapdItems.value = await api.tapdSearchItems(
+        cfg.workspace_id,
+        cfg.username || "",
+        tapdTab.value,
+        tapdQuery.value.trim(),
+      );
+    }
+  } catch (e) {
+    tapdItems.value = [];
+    tapdError.value = String(e);
+  } finally {
+    tapdLoading.value = false;
+  }
+}
+
+async function openTapdPicker() {
+  if (busy.value) return;
+  tapdNotice.value = "";
+  try {
+    tapdCfg.value = await api.tapdGetConfig();
+  } catch (e) {
+    tapdNotice.value = `读取 TAPD 配置失败：${e}`;
+    return;
+  }
+  const cfg = tapdCfg.value;
+  if (!cfg || !cfg.token.trim() || !cfg.workspace_id.trim()) {
+    tapdNotice.value = "请先在「设置 → TAPD 集成」里填写个人访问令牌并选择项目";
+    return;
+  }
+  tapdOpen.value = true;
+  tapdTab.value = "todo";
+  tapdQuery.value = "";
+  tapdItems.value = [];
+  tapdPicked.value = new Map();
+  await loadTapdItems();
+}
+
+function closeTapdPicker() {
+  tapdOpen.value = false;
+  tapdError.value = "";
+}
+
+function switchTapdTab(tab: "todo" | "story" | "bug") {
+  if (tapdTab.value === tab) return;
+  tapdTab.value = tab;
+  tapdQuery.value = "";
+  tapdItems.value = [];
+  void loadTapdItems();
+}
+
+function onTapdQueryInput() {
+  if (tapdSearchTimer !== null) window.clearTimeout(tapdSearchTimer);
+  tapdSearchTimer = window.setTimeout(() => {
+    tapdSearchTimer = null;
+    void loadTapdItems();
+  }, 350);
+}
+
+function insertTapdLinks() {
+  const picked = tapdPickedList.value;
+  if (!picked.length) return;
+  const user = (tapdCfg.value?.username || "").trim();
+  const blocks: string[] = [];
+  for (const item of picked) {
+    const lines: string[] = [];
+    if (!message.value.includes(item.id)) {
+      lines.push(`【${tapdKindLabel(item)} ${item.id}】${item.title}`);
+    }
+    if (!message.value.includes(`${tapdMarker(item)}=${item.id}`)) {
+      lines.push(user ? `${tapdMarker(item)}=${item.id} --user=${user}` : `${tapdMarker(item)}=${item.id}`);
+    }
+    if (lines.length) blocks.push(lines.join("\n"));
+  }
+  if (!blocks.length) {
+    tapdNotice.value = "所选单据已经在提交说明里了";
+  } else {
+    // 第一张单直接接在现有内容（如【测试】前缀）后面，不另起一行；多选时其余单据各占一行
+    const base = message.value.replace(/\s+$/, "");
+    message.value = `${base}${blocks.join("\n")}`;
+    tapdNotice.value = `已写入 ${picked.length} 条 TAPD 关联`;
+    void nextTick(() => {
+      const el = commitMsgEl.value;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+  tapdOpen.value = false;
 }
 </script>
 
@@ -611,15 +829,34 @@ function openCompareEntry(e: StatusEntry) {
         <div class="block-banner-head">
           <div>
             <b>有 {{ conflicts.length }} 个冲突未解决，提交已阻塞</b>
-            <span>用它的 = 采用 SVN 上的版本（覆盖本地）；用我的 = 保留本地版本。两种方式都会清除冲突状态并自动备份原文件。</span>
+            <span v-if="contentConflicts.length">内容冲突：用它的 = 采用 SVN 上的版本（覆盖本地）；用我的 = 保留本地版本。两种方式都会清除冲突状态并自动备份原文件。</span>
+            <span v-if="treeConflicts.length">树冲突（文件增删层面的冲突）：不能用「用它的 / 用我的」，请用树冲突专属的「采用 SVN 版本」或「保留本地」。</span>
           </div>
           <div class="conflict-batch-actions">
-            <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click="resolveAllConflicts('theirs-full')">全部用 SVN 上的</button>
-            <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click="resolveAllConflicts('mine-full')">全部用我的</button>
+            <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" title="内容冲突采用 SVN 上的版本；树冲突备份本地文件后还原并更新为服务端版本" @click="resolveAllConflicts('theirs-full')">全部采用 SVN 版本</button>
+            <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" title="内容冲突保留本地版本；树冲突只清除冲突标记、保留当前工作副本状态" @click="resolveAllConflicts('mine-full')">全部保留本地</button>
           </div>
         </div>
-        <div class="conflict-list">
-          <div v-for="c in conflicts" :key="c.path" class="conflict-item">
+        <div v-if="treeConflicts.length" class="conflict-list">
+          <div class="conflict-group-title">树冲突 · {{ treeConflicts.length }} 项 <small>按文件 / 目录增删冲突处理</small></div>
+          <div v-for="c in treeConflicts" :key="c.path" class="conflict-item tree">
+            <div class="conflict-main">
+              <code :title="c.relPath">{{ c.relPath }}</code>
+              <small class="conflict-desc">{{ treeConflictDesc(c) }}</small>
+              <small v-if="treeInfos[c.path]" class="conflict-sub">
+                采用 SVN 版本：{{ treeInfos[c.path].acceptIncomingNote }}　保留本地：{{ treeInfos[c.path].keepLocalNote }}
+              </small>
+            </div>
+            <div class="conflict-item-actions">
+              <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" title="备份本地文件，然后还原并更新为服务端版本" @click.stop="resolveTreeConflictEntry(c, 'theirs')">{{ resolvingConflict === c.path ? "处理中…" : "采用 SVN 版本" }}</button>
+              <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" title="保留当前工作副本状态，只清除冲突标记" @click.stop="resolveTreeConflictEntry(c, 'working')">保留本地</button>
+              <button type="button" class="conflict-btn merge" :disabled="busy || Boolean(resolvingConflict)" title="在资源管理器中打开冲突文件所在目录" @click.stop="openConflictDir(c)">打开所在目录</button>
+            </div>
+          </div>
+        </div>
+        <div v-if="contentConflicts.length" class="conflict-list">
+          <div v-if="treeConflicts.length" class="conflict-group-title">内容冲突 · {{ contentConflicts.length }} 项 <small>文本 / 二进制 / 属性冲突</small></div>
+          <div v-for="c in contentConflicts" :key="c.path" class="conflict-item">
             <code :title="c.relPath">{{ c.relPath }}</code>
             <div class="conflict-item-actions">
               <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(c, 'theirs-full')">用它的（SVN 上的）</button>
@@ -718,14 +955,23 @@ function openCompareEntry(e: StatusEntry) {
                   <span class="st">{{ formatKind(e) }}</span>
                 </span>
                 <span class="path" :title="e.path">{{ e.relPath }}</span>
-                <small v-if="kindKey(e.kind) === 'conflicted'">需先解决冲突</small>
+                <small v-if="kindKey(e.kind) === 'conflicted'">{{ e.treeConflicted ? treeConflictDesc(e) : "需先解决冲突" }}</small>
                 <small v-else>不纳入提交</small>
                 <div v-if="kindKey(e.kind) === 'conflicted' || e.conflicted" class="conflict-row-actions" @click.stop>
-                  <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(e, 'theirs-full')">
-                    {{ resolvingConflict === e.path ? "处理中…" : "用它的（SVN 上的）" }}
-                  </button>
-                  <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(e, 'mine-full')">用我的</button>
-                  <button type="button" class="conflict-btn merge" :disabled="busy || Boolean(resolvingConflict)" @click.stop="openCompareEntry(e)">打开合并…</button>
+                  <template v-if="e.treeConflicted">
+                    <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" title="备份本地文件，然后还原并更新为服务端版本" @click.stop="resolveTreeConflictEntry(e, 'theirs')">
+                      {{ resolvingConflict === e.path ? "处理中…" : "采用 SVN 版本" }}
+                    </button>
+                    <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" title="保留当前工作副本状态，只清除冲突标记" @click.stop="resolveTreeConflictEntry(e, 'working')">保留本地</button>
+                    <button type="button" class="conflict-btn merge" :disabled="busy || Boolean(resolvingConflict)" title="在资源管理器中打开所在目录" @click.stop="openConflictDir(e)">打开所在目录</button>
+                  </template>
+                  <template v-else>
+                    <button type="button" class="conflict-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(e, 'theirs-full')">
+                      {{ resolvingConflict === e.path ? "处理中…" : "用它的（SVN 上的）" }}
+                    </button>
+                    <button type="button" class="conflict-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click.stop="resolveConflictEntry(e, 'mine-full')">用我的</button>
+                    <button type="button" class="conflict-btn merge" :disabled="busy || Boolean(resolvingConflict)" @click.stop="openCompareEntry(e)">打开合并…</button>
+                  </template>
                 </div>
               </div>
               <div v-if="!eligible.length && !nonEligible.length" class="empty-line">
@@ -749,8 +995,15 @@ function openCompareEntry(e: StatusEntry) {
                 {{ `【${tab}】` }}
               </button>
             </div>
-            <label for="commit-msg">提交说明 <small>必填</small></label>
-            <textarea id="commit-msg" v-model="message" :disabled="busy" rows="4" placeholder="说明这次提交改了什么，以及为什么。" @keydown.ctrl.enter.prevent="submit" @keydown.meta.enter.prevent="submit"></textarea>
+            <div class="commit-msg-head">
+              <label for="commit-msg">提交说明 <small>必填</small></label>
+              <button v-if="tapdEnabled" type="button" class="tapd-link" :disabled="busy" title="从 TAPD 选择需求 / 缺陷并写入提交说明" @click="openTapdPicker">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
+                TAPD 关联
+              </button>
+            </div>
+            <div v-if="tapdNotice" class="tapd-notice">{{ tapdNotice }}</div>
+            <textarea id="commit-msg" ref="commitMsgEl" v-model="message" :disabled="busy" rows="4" placeholder="说明这次提交改了什么，以及为什么。" @keydown.ctrl.enter.prevent="submit" @keydown.meta.enter.prevent="submit"></textarea>
             <div v-if="history.length" class="history">
               <span>历史消息</span>
               <button v-for="(m, i) in history" :key="i" class="hist-item" :disabled="busy" @click="useHistoryMessage(m)" :title="m">{{ m.split('\n')[0].slice(0, 42) }}</button>
@@ -782,7 +1035,22 @@ function openCompareEntry(e: StatusEntry) {
       @click.stop
       @contextmenu.prevent
     >
-      <template v-if="rowMenu.entry.conflicted">
+      <template v-if="rowMenu.entry.conflicted && rowMenu.entry.treeConflicted">
+        <button type="button" class="row-menu-btn conflict-menu-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click="resolveTreeConflictEntry(rowMenu.entry, 'theirs')">
+          <span>采用 SVN 版本</span>
+          <code>备份本地文件 → 还原 → 更新为服务端版本</code>
+        </button>
+        <button type="button" class="row-menu-btn conflict-menu-btn mine" :disabled="busy || Boolean(resolvingConflict)" @click="resolveTreeConflictEntry(rowMenu.entry, 'working')">
+          <span>保留本地</span>
+          <code>保留当前工作副本状态，只清除冲突标记</code>
+        </button>
+        <button type="button" class="row-menu-btn" :disabled="busy || Boolean(resolvingConflict)" @click="closeRowMenu(); openConflictDir(rowMenu.entry)">
+          <span>打开所在目录</span>
+          <code>{{ rowMenu.entry.dir || "资源管理器" }}</code>
+        </button>
+        <div class="row-menu-sep"></div>
+      </template>
+      <template v-else-if="rowMenu.entry.conflicted">
         <button type="button" class="row-menu-btn conflict-menu-btn theirs" :disabled="busy || Boolean(resolvingConflict)" @click="resolveConflictEntry(rowMenu.entry, 'theirs-full')">
           <span>用它的（SVN 上的）</span>
           <code>采用仓库版本并清除冲突</code>
@@ -832,6 +1100,53 @@ function openCompareEntry(e: StatusEntry) {
           </button>
         </div>
       </div>
+    </div>
+
+    <div v-if="tapdOpen" class="tapd-mask" @mousedown.self="closeTapdPicker">
+      <section class="tapd-picker" role="dialog" aria-modal="true" aria-label="关联 TAPD 单据">
+        <header class="tp-head">
+          <div>
+            <b>关联 TAPD 单据</b>
+            <small>{{ tapdCfg?.workspace_name || tapdCfg?.workspace_id }}<template v-if="tapdCfg?.username"> · {{ tapdCfg.username }}</template></small>
+          </div>
+          <button type="button" class="icon-btn" title="关闭" @click="closeTapdPicker">✕</button>
+        </header>
+        <div class="tp-tabs">
+          <button type="button" class="tp-tab" :class="{ active: tapdTab === 'todo' }" @click="switchTapdTab('todo')">我的待办</button>
+          <button type="button" class="tp-tab" :class="{ active: tapdTab === 'story' }" @click="switchTapdTab('story')">需求</button>
+          <button type="button" class="tp-tab" :class="{ active: tapdTab === 'bug' }" @click="switchTapdTab('bug')">缺陷</button>
+        </div>
+        <input
+          v-if="tapdTab !== 'todo'"
+          v-model="tapdQuery"
+          class="tp-search"
+          type="text"
+          :placeholder="tapdTab === 'bug' ? '按缺陷标题或编号搜索，留空显示全部我处理的缺陷' : '按需求名称或编号搜索，留空显示全部我负责的需求'"
+          @input="onTapdQueryInput"
+        />
+        <div v-else class="tp-tip">待办需求 + 我处理的缺陷；切到「需求 / 缺陷」可按名称或编号搜索。</div>
+        <div class="tp-list">
+          <div v-if="tapdLoading" class="tp-empty">加载中…</div>
+          <div v-else-if="tapdError" class="tp-error">{{ tapdError }}</div>
+          <div v-else-if="!tapdItems.length" class="tp-empty">没有找到单据</div>
+          <template v-else>
+            <label v-for="item in tapdItems" :key="tapdKey(item)" class="tp-row" :class="{ picked: isTapdPicked(item) }">
+              <input type="checkbox" :checked="isTapdPicked(item)" @change="toggleTapdPick(item)" />
+              <span class="tp-kind" :class="item.kind">{{ tapdKindLabel(item) }}</span>
+              <span class="tp-id">{{ item.id }}</span>
+              <span class="tp-title" :title="item.title">{{ item.title }}</span>
+              <em v-if="item.status" class="tp-status">{{ item.status }}</em>
+            </label>
+          </template>
+        </div>
+        <footer class="tp-foot">
+          <span>已选 {{ tapdPickedList.length }} 项 · 写入提交说明时带上编号、名称和 --story / --bug 标记</span>
+          <div>
+            <button type="button" class="btn" @click="closeTapdPicker">取消</button>
+            <button type="button" class="btn primary" :disabled="!tapdPickedList.length" @click="insertTapdLinks">插入到提交说明</button>
+          </div>
+        </footer>
+      </section>
     </div>
   </div>
 </template>
@@ -994,14 +1309,14 @@ textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
 .commit-message label small{font-weight:400;color:var(--ink-faint);margin-left:4px}
 textarea{resize:vertical;padding:12px 13px;font-size:13.5px;line-height:1.7;border-radius:10px;border-color:var(--line);background:var(--surface);color:var(--ink);min-height:116px;flex:0 0 auto}
 textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ring)}
-.history{gap:5px;font-size:11.5px;flex:0 1 auto;min-height:0;max-height:170px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-right:2px}
+.history{gap:5px;font-size:11.5px;flex:1 1 auto;min-height:0;max-height:none;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-right:2px}
 .history>span{flex:none}
 .history::-webkit-scrollbar{width:10px}
 .history::-webkit-scrollbar-track{background:transparent}
 .history::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:6px;border:3px solid transparent;background-clip:padding-box}
 .history::-webkit-scrollbar-thumb:hover{background:var(--ink-muted);border:3px solid transparent;background-clip:padding-box}
 .commit-dialog.has-conflicts textarea{min-height:116px}
-.commit-dialog.has-conflicts .history{max-height:96px;min-height:60px}
+.commit-dialog.has-conflicts .history{max-height:none;min-height:0}
 .hist-item{padding:6px 9px;border-radius:8px;background:var(--surface-raised);border:1px solid var(--line);font-size:11.5px;color:var(--ink-soft);flex:none}
 .hist-item:hover{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink)}
 .error-box{padding:10px 12px;border-radius:9px;border-left:0;border:1px solid var(--danger);font-size:12px}
@@ -1038,6 +1353,17 @@ textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ri
 .row-menu-btn.danger{color:var(--danger-ink)}
 .row-menu-btn.danger:hover{background:var(--danger-bg);color:var(--danger-ink)}
 .row-menu-btn.danger code{color:var(--danger-ink);opacity:.75}
+
+/* 树冲突 */
+.conflict-list + .conflict-list{margin-top:10px}
+.conflict-group-title{display:flex;align-items:baseline;gap:8px;padding:2px 2px 6px;font-size:12px;font-weight:700;color:var(--ink-soft)}
+.conflict-group-title small{font-weight:400;font-size:11px;color:var(--ink-muted)}
+.conflict-item.tree{align-items:flex-start}
+.conflict-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.conflict-main code{font-family:var(--mono);font-size:11.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conflict-desc{font-size:11.5px;line-height:1.5;color:var(--danger-ink)}
+.conflict-sub{font-size:11px;line-height:1.5;color:var(--ink-muted)}
+.conflict-item.tree .conflict-item-actions{align-self:center}
 .del-confirm-mask{position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,.45);display:grid;place-items:center;padding:20px}
 .del-confirm{width:min(440px,100%);background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow-pop);padding:18px 20px;display:flex;flex-direction:column;gap:10px}
 .del-confirm b{font-size:14px}
@@ -1046,4 +1372,40 @@ textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ri
 .del-confirm-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .btn.danger-btn{background:var(--danger);border-color:var(--danger);color:#fff;font-weight:700}
 .btn.danger-btn:hover{filter:brightness(.94);color:#fff}
+
+/* TAPD 关联 */
+.commit-msg-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tapd-link{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border:1px solid var(--accent-line);border-radius:999px;background:var(--accent-soft);color:var(--accent-ink);font-size:12px;font-weight:650;cursor:pointer;white-space:nowrap}
+.tapd-link:hover:not(:disabled){border-color:var(--accent)}
+.tapd-link:disabled{opacity:.45;cursor:not-allowed}
+.tapd-link svg{width:13px;height:13px;flex:none}
+.tapd-notice{font-size:11.5px;line-height:1.5;color:var(--accent-ink)}
+.tapd-mask{position:fixed;inset:0;z-index:10001;background:rgba(15,23,42,.45);display:grid;place-items:center;padding:20px}
+.tapd-picker{width:min(780px,100%);max-height:min(640px,100%);background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow-pop);display:flex;flex-direction:column;overflow:hidden}
+.tp-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 20px 10px}
+.tp-head b{display:block;font-size:15px}
+.tp-head small{display:block;margin-top:3px;font-size:11.5px;color:var(--ink-muted)}
+.tp-head .icon-btn{width:30px;height:30px;border:0;border-radius:8px;background:transparent;color:var(--ink-muted);cursor:pointer;font-size:14px}
+.tp-head .icon-btn:hover{background:var(--surface-sunken);color:var(--ink)}
+.tp-tabs{display:flex;gap:6px;padding:0 20px 10px}
+.tp-tab{height:29px;padding:0 12px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink-muted);font-size:12px;cursor:pointer}
+.tp-tab:hover{background:var(--surface-raised);color:var(--ink)}
+.tp-tab.active{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink);font-weight:650}
+.tp-search{margin:0 20px 8px;height:34px;padding:0 11px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink);font-size:12.5px}
+.tp-search:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ring)}
+.tp-tip{padding:0 20px 8px;font-size:11.5px;color:var(--ink-faint)}
+.tp-list{flex:1;min-height:150px;max-height:380px;overflow:auto;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:4px 0}
+.tp-empty,.tp-error{padding:34px 20px;text-align:center;font-size:12.5px;color:var(--ink-muted)}
+.tp-error{color:var(--danger-ink)}
+.tp-row{display:grid;grid-template-columns:18px 42px 168px 1fr auto;align-items:center;gap:9px;padding:8px 20px;cursor:pointer;font-size:12.5px}
+.tp-row:hover{background:var(--surface-raised)}
+.tp-row.picked{background:var(--accent-soft)}
+.tp-row input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
+.tp-kind{justify-self:start;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:var(--accent-soft);color:var(--accent-ink);border:1px solid var(--accent-line)}
+.tp-kind.bug{background:var(--danger-bg);color:var(--danger-ink);border-color:color-mix(in srgb,var(--danger) 30%,transparent)}
+.tp-id{font-family:var(--mono);font-size:11px;color:var(--ink-muted)}
+.tp-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.tp-status{font-style:normal;font-size:10.5px;color:var(--ink-muted);padding:2px 7px;border:1px solid var(--line);border-radius:999px;white-space:nowrap}
+.tp-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 20px;font-size:11.5px;color:var(--ink-muted)}
+.tp-foot>div{display:flex;gap:8px;flex:none}
 </style>

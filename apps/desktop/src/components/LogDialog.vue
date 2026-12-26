@@ -17,6 +17,262 @@ import {
 const props = defineProps<{ target: string; standalone?: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
+/* ---------------- 三栏工作台：分隔条可拖动 + 布局保存 ---------------- */
+const LOG_LAYOUT_KEY = "colasvn.logWorkbenchLayout.v1";
+const logLayout = ref({ sideW: 216, revW: 400, msgH: 170 });
+type LogDragKind = "side" | "rev" | "msg";
+const logDrag = ref<{
+  kind: LogDragKind;
+  startX: number;
+  startY: number;
+  sideW: number;
+  revW: number;
+  msgH: number;
+} | null>(null);
+const logBodyRef = ref<HTMLElement | null>(null);
+
+/* 表格列宽（三栏工作台内：修订列表列 + 变更路径列） */
+const logCols = ref({
+  revNo: 58,
+  revAuthor: 96,
+  revDate: 116,
+  pathW: 170,
+  pathAct: 78,
+  pathCopy: 120,
+});
+type ColDragKind = "rev-no" | "rev-author" | "rev-date" | "path" | "path-act" | "path-copy";
+const colDrag = ref<{ kind: ColDragKind; startX: number; startW: number; availW: number } | null>(null);
+
+function clampNum(v: number, lo: number, hi: number) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function loadLogLayout() {
+  try {
+    const raw = localStorage.getItem(LOG_LAYOUT_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object") return;
+    const sideW = Number(obj.sideW);
+    const revW = Number(obj.revW);
+    const msgH = Number(obj.msgH);
+    if (Number.isFinite(sideW)) logLayout.value.sideW = clampNum(sideW, 160, 520);
+    if (Number.isFinite(revW)) logLayout.value.revW = clampNum(revW, 240, 900);
+    if (Number.isFinite(msgH)) logLayout.value.msgH = clampNum(msgH, 84, 420);
+    const cols = obj.cols && typeof obj.cols === "object" ? obj.cols : null;
+    if (cols) {
+      const c = logCols.value;
+      const num = (v: unknown, lo: number, hi: number, def: number) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? clampNum(n, lo, hi) : def;
+      };
+      c.revNo = num(cols.revNo, 44, 200, c.revNo);
+      c.revAuthor = num(cols.revAuthor, 48, 280, c.revAuthor);
+      c.revDate = num(cols.revDate, 64, 340, c.revDate);
+      c.pathW = num(cols.pathW, 100, 620, c.pathW);
+      c.pathAct = num(cols.pathAct, 48, 220, c.pathAct);
+      c.pathCopy = num(cols.pathCopy, 64, 420, c.pathCopy);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveLogLayout() {
+  try {
+    localStorage.setItem(
+      LOG_LAYOUT_KEY,
+      JSON.stringify({ ...logLayout.value, cols: logCols.value }),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 窗口/面板变窄时收窄列宽，保证右侧内容不被挤出可视区。 */
+function clampLogCols() {
+  const body = logBodyRef.value;
+  if (!body || logStyle.value !== "d") return;
+  const w = body.clientWidth;
+  if (w <= 0) return;
+  const c = logCols.value;
+  let over = c.revNo + c.revAuthor + c.revDate + 120 - w;
+  if (over > 0) {
+    const d = Math.min(over, c.revDate - 64);
+    c.revDate -= d;
+    over -= d;
+  }
+  if (over > 0) {
+    const d = Math.min(over, c.revAuthor - 48);
+    c.revAuthor -= d;
+    over -= d;
+  }
+  if (over > 0) {
+    const d = Math.min(over, c.revNo - 44);
+    c.revNo -= d;
+  }
+  let over2 = c.pathW + c.pathAct + c.pathCopy + 64 - w;
+  if (over2 > 0) {
+    const d = Math.min(over2, c.pathCopy - 64);
+    c.pathCopy -= d;
+    over2 -= d;
+  }
+  if (over2 > 0) {
+    const d = Math.min(over2, c.pathW - 100);
+    c.pathW -= d;
+    over2 -= d;
+  }
+  if (over2 > 0) {
+    const d = Math.min(over2, c.pathAct - 48);
+    c.pathAct -= d;
+  }
+}
+
+function colWidthOf(kind: ColDragKind) {
+  const c = logCols.value;
+  switch (kind) {
+    case "rev-no":
+      return c.revNo;
+    case "rev-author":
+      return c.revAuthor;
+    case "rev-date":
+      return c.revDate;
+    case "path":
+      return c.pathW;
+    case "path-act":
+      return c.pathAct;
+    default:
+      return c.pathCopy;
+  }
+}
+
+function startColDrag(kind: ColDragKind, ev: PointerEvent) {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  closeLogMenu();
+  const body = logBodyRef.value;
+  const availW = body?.clientWidth ?? 1200;
+  colDrag.value = { kind, startX: ev.clientX, startW: colWidthOf(kind), availW };
+  const onMove = (e: PointerEvent) => {
+    const d = colDrag.value;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    const c = logCols.value;
+    switch (d.kind) {
+      case "rev-no":
+        c.revNo = Math.round(clampNum(d.startW + dx, 44, Math.max(44, d.availW - c.revAuthor - c.revDate - 120)));
+        break;
+      case "rev-author":
+        c.revAuthor = Math.round(clampNum(d.startW + dx, 48, Math.max(48, d.availW - c.revNo - c.revDate - 120)));
+        break;
+      case "rev-date":
+        c.revDate = Math.round(clampNum(d.startW + dx, 64, Math.max(64, d.availW - c.revNo - c.revAuthor - 120)));
+        break;
+      case "path":
+        c.pathW = Math.round(clampNum(d.startW + dx, 100, Math.max(100, d.availW - c.pathAct - c.pathCopy - 64)));
+        break;
+      case "path-act":
+        c.pathAct = Math.round(clampNum(d.startW + dx, 48, Math.max(48, d.availW - c.pathW - c.pathCopy - 64)));
+        break;
+      case "path-copy":
+        c.pathCopy = Math.round(clampNum(d.startW + dx, 64, Math.max(64, d.availW - c.pathW - c.pathAct - 64)));
+        break;
+    }
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    colDrag.value = null;
+    clampLogCols();
+    saveLogLayout();
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+function startLogDrag(kind: LogDragKind, ev: PointerEvent) {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  try {
+    (ev.currentTarget as HTMLElement).setPointerCapture(ev.pointerId);
+  } catch {
+    /* ignore */
+  }
+  logDrag.value = {
+    kind,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    sideW: logLayout.value.sideW,
+    revW: logLayout.value.revW,
+    msgH: logLayout.value.msgH,
+  };
+}
+
+function onLogDrag(ev: PointerEvent) {
+  const d = logDrag.value;
+  if (!d) return;
+  const body = logBodyRef.value;
+  const totalW = body?.clientWidth ?? 1200;
+  const totalH = body?.clientHeight ?? 600;
+  if (d.kind === "side") {
+    const max = Math.max(200, totalW - d.revW - 320);
+    logLayout.value.sideW = Math.round(clampNum(d.sideW + (ev.clientX - d.startX), 160, max));
+  } else if (d.kind === "rev") {
+    const max = Math.max(260, totalW - d.sideW - 320);
+    logLayout.value.revW = Math.round(clampNum(d.revW + (ev.clientX - d.startX), 260, max));
+  } else {
+    const max = Math.max(120, totalH - 140);
+    logLayout.value.msgH = Math.round(clampNum(d.msgH + (ev.clientY - d.startY), 84, max));
+  }
+}
+
+function endLogDrag(ev?: PointerEvent) {
+  if (!logDrag.value) return;
+  if (ev) {
+    try {
+      (ev.currentTarget as HTMLElement | null)?.releasePointerCapture?.(ev.pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
+  logDrag.value = null;
+  saveLogLayout();
+}
+
+/** 窗口变小时把列宽/消息区高度收回到可用范围内，避免把右侧或列表挤没。 */
+function onLogWindowResize() {
+  const body = logBodyRef.value;
+  if (!body || logStyle.value !== "d") return;
+  const totalW = body.clientWidth;
+  const totalH = body.clientHeight;
+  if (totalW <= 0 || totalH <= 0) return;
+  const maxSide = Math.max(160, totalW - logLayout.value.revW - 320);
+  if (logLayout.value.sideW > maxSide) logLayout.value.sideW = maxSide;
+  const maxRev = Math.max(260, totalW - logLayout.value.sideW - 320);
+  if (logLayout.value.revW > maxRev) logLayout.value.revW = maxRev;
+  const maxMsg = Math.max(120, totalH - 140);
+  if (logLayout.value.msgH > maxMsg) logLayout.value.msgH = maxMsg;
+  clampLogCols();
+}
+
+const logBodyStyle = computed(() =>
+  logStyle.value === "d"
+    ? {
+        "--side-w": `${logLayout.value.sideW}px`,
+        "--rev-w": `${logLayout.value.revW}px`,
+        "--msg-h": `${logLayout.value.msgH}px`,
+        "--rc-no": `${logCols.value.revNo}px`,
+        "--rc-author": `${logCols.value.revAuthor}px`,
+        "--rc-date": `${logCols.value.revDate}px`,
+        "--pc-path": `${logCols.value.pathW}px`,
+        "--pc-act": `${logCols.value.pathAct}px`,
+        "--pc-copy": `${logCols.value.pathCopy}px`,
+      }
+    : undefined,
+);
+loadLogLayout();
+
 const entries = ref<LogEntry[]>([]);
 const selectedRev = ref<number | null>(null);
 const selectedRevs = ref<Set<number>>(new Set());
@@ -1081,6 +1337,8 @@ onMounted(async () => {
   unlisten = await api.onLogEvent(applyEvent);
   window.addEventListener("click", closeLogMenu);
   window.addEventListener("keydown", onWindowKeydown);
+  window.addEventListener("resize", onLogWindowResize);
+  onLogWindowResize();
   await loadTargetInfo();
   await startQuery(true);
   pollTimer = window.setInterval(() => {
@@ -1095,6 +1353,7 @@ onBeforeUnmount(() => {
   if (unlisten) unlisten();
   window.removeEventListener("click", closeLogMenu);
   window.removeEventListener("keydown", onWindowKeydown);
+  window.removeEventListener("resize", onLogWindowResize);
   if (pollTimer !== null) window.clearInterval(pollTimer);
   if (copyNoticeTimer !== null) window.clearTimeout(copyNoticeTimer);
   stopTimer();
@@ -1206,7 +1465,7 @@ onBeforeUnmount(() => {
         <button class="link-btn" @click="mergeNotice = null">{{ tr("知道了", "Dismiss") }}</button>
       </div>
 
-      <div class="log-body" :class="{ 'd-workbench': logStyle === 'd' }">
+      <div ref="logBodyRef" class="log-body" :class="{ 'd-workbench': logStyle === 'd' }" :style="logBodyStyle">
         <aside v-if="logStyle === 'd'" class="d-side">
           <div class="d-side-block">
             <b>{{ tr("筛选修订", "Filter revisions") }}</b>
@@ -1229,10 +1488,37 @@ onBeforeUnmount(() => {
         </aside>
         <div class="rev-pane">
           <div class="rev-head">
-            <span>{{ tr("修订号", "Revision") }}</span>
+            <span>
+              {{ tr("修订号", "Revision") }}
+              <i
+                v-if="logStyle === 'd'"
+                class="col-resizer"
+                :class="{ dragging: colDrag?.kind === 'rev-no' }"
+                title="拖动调整「修订号」列宽"
+                @pointerdown="startColDrag('rev-no', $event)"
+              ></i>
+            </span>
             <span>{{ tr("操作", "Actions") }}</span>
-            <span>{{ tr("作者", "Author") }}</span>
-            <span>{{ tr("日期", "Date") }}</span>
+            <span>
+              {{ tr("作者", "Author") }}
+              <i
+                v-if="logStyle === 'd'"
+                class="col-resizer"
+                :class="{ dragging: colDrag?.kind === 'rev-author' }"
+                title="拖动调整「作者」列宽"
+                @pointerdown="startColDrag('rev-author', $event)"
+              ></i>
+            </span>
+            <span>
+              {{ tr("日期", "Date") }}
+              <i
+                v-if="logStyle === 'd'"
+                class="col-resizer"
+                :class="{ dragging: colDrag?.kind === 'rev-date' }"
+                title="拖动调整「日期」列宽"
+                @pointerdown="startColDrag('rev-date', $event)"
+              ></i>
+            </span>
             <span>{{ tr("提交说明", "Message") }}</span>
           </div>
           <div class="rev-list">
@@ -1344,9 +1630,36 @@ onBeforeUnmount(() => {
           </div>
           <template v-else>
             <div class="path-head">
-              <span>{{ tr("路径", "Path") }}</span>
-              <span>{{ tr("操作", "Action") }}</span>
-              <span>{{ tr("复制自路径", "Copy from path") }}</span>
+              <span>
+                {{ tr("路径", "Path") }}
+                <i
+                  v-if="logStyle === 'd'"
+                  class="col-resizer"
+                  :class="{ dragging: colDrag?.kind === 'path' }"
+                  title="拖动调整「路径」列宽"
+                  @pointerdown="startColDrag('path', $event)"
+                ></i>
+              </span>
+              <span>
+                {{ tr("操作", "Action") }}
+                <i
+                  v-if="logStyle === 'd'"
+                  class="col-resizer"
+                  :class="{ dragging: colDrag?.kind === 'path-act' }"
+                  title="拖动调整「操作」列宽"
+                  @pointerdown="startColDrag('path-act', $event)"
+                ></i>
+              </span>
+              <span>
+                {{ tr("复制自路径", "Copy from path") }}
+                <i
+                  v-if="logStyle === 'd'"
+                  class="col-resizer"
+                  :class="{ dragging: colDrag?.kind === 'path-copy' }"
+                  title="拖动调整「复制自路径」列宽"
+                  @pointerdown="startColDrag('path-copy', $event)"
+                ></i>
+              </span>
               <span>{{ tr("修订号", "Revision") }}</span>
             </div>
             <div class="paths-scroll">
@@ -1384,6 +1697,36 @@ onBeforeUnmount(() => {
             </div>
           </template>
         </div>
+
+        <template v-if="logStyle === 'd'">
+          <div
+            class="d-split v side"
+            :class="{ dragging: logDrag?.kind === 'side' }"
+            title="拖动调整左侧筛选区宽度"
+            @pointerdown="startLogDrag('side', $event)"
+            @pointermove="onLogDrag"
+            @pointerup="endLogDrag"
+            @pointercancel="endLogDrag"
+          ></div>
+          <div
+            class="d-split v rev"
+            :class="{ dragging: logDrag?.kind === 'rev' }"
+            title="拖动调整修订列表宽度"
+            @pointerdown="startLogDrag('rev', $event)"
+            @pointermove="onLogDrag"
+            @pointerup="endLogDrag"
+            @pointercancel="endLogDrag"
+          ></div>
+          <div
+            class="d-split h"
+            :class="{ dragging: logDrag?.kind === 'msg' }"
+            title="拖动调整提交说明区域高度"
+            @pointerdown="startLogDrag('msg', $event)"
+            @pointermove="onLogDrag"
+            @pointerup="endLogDrag"
+            @pointercancel="endLogDrag"
+          ></div>
+        </template>
       </div>
 
       <div class="status-line" :class="status">
@@ -1958,7 +2301,7 @@ onBeforeUnmount(() => {
 .log-dialog.style-d .style-chip{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}
 .log-dialog.style-d .target-chip{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}
 .log-dialog.style-d > .filter-bar{display:none}
-.log-dialog.style-d .log-body{display:grid;grid-template-columns:216px 400px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);min-height:0;overflow:hidden}
+.log-dialog.style-d .log-body{position:relative;display:grid;grid-template-columns:var(--side-w,216px) var(--rev-w,400px) minmax(0,1fr);grid-template-rows:var(--msg-h,170px) minmax(0,1fr);min-height:0;overflow:hidden}
 .log-dialog.style-d .d-side{grid-column:1;grid-row:1 / 3;border-right:1px solid var(--line);background:var(--surface-raised);padding:14px 12px;display:flex;flex-direction:column;gap:16px;overflow:auto;min-height:0}
 .d-side-block{display:flex;flex-direction:column;gap:8px;padding-bottom:14px;border-bottom:1px solid var(--line)}
 .d-side-block:last-child{border-bottom:0;padding-bottom:0}
@@ -1971,16 +2314,32 @@ onBeforeUnmount(() => {
 .d-side-meta code{font-family:var(--mono);font-size:10px;line-height:1.5;color:var(--ink-muted);word-break:break-all;background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:6px 7px}
 .d-side-busy{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--accent-ink)}
 .log-dialog.style-d .rev-pane{grid-column:2;grid-row:1 / 3;min-height:0;border-right:1px solid var(--line);border-bottom:0}
-.log-dialog.style-d .rev-head{grid-template-columns:58px 96px 116px minmax(0,1fr);gap:8px;padding:0 11px;height:36px}
+.log-dialog.style-d .rev-head{grid-template-columns:var(--rc-no,58px) var(--rc-author,96px) var(--rc-date,116px) minmax(0,1fr);gap:8px;padding:0 11px;height:36px}
 .log-dialog.style-d .rev-head span:nth-child(2){display:none}
-.log-dialog.style-d .rev-row{grid-template-columns:58px 96px 116px minmax(0,1fr);gap:8px;padding:0 11px 0 9px;height:40px}
+.log-dialog.style-d .rev-row{grid-template-columns:var(--rc-no,58px) var(--rc-author,96px) var(--rc-date,116px) minmax(0,1fr);gap:8px;padding:0 11px 0 9px;height:40px}
 .log-dialog.style-d .rev-row .rev-act{display:none}
 .log-dialog.style-d .rev-no{color:#0f766e}
-.log-dialog.style-d .msg-pane{grid-column:3;grid-row:1;height:auto;min-height:112px;max-height:230px;padding:16px 19px;font-size:13.5px;line-height:1.72;border-bottom:1px solid var(--line)}
+.log-dialog.style-d .msg-pane{grid-column:3;grid-row:1;min-height:0;max-height:none;padding:16px 19px;font-size:13.5px;line-height:1.72;border-bottom:1px solid var(--line)}
 .log-dialog.style-d .paths-pane{grid-column:3;grid-row:2;min-height:0}
 .log-dialog.style-d .paths-title{height:36px;padding:0 17px;background:var(--surface-raised)}
-.log-dialog.style-d .path-head{padding:0 17px;height:29px}
-.log-dialog.style-d .path-row{padding:4px 17px;min-height:31px}
+.log-dialog.style-d .path-head{grid-template-columns:var(--pc-path,170px) var(--pc-act,78px) var(--pc-copy,120px) minmax(64px,1fr);padding:0 17px;height:29px}
+.log-dialog.style-d .path-row{grid-template-columns:var(--pc-path,170px) var(--pc-act,78px) var(--pc-copy,120px) minmax(64px,1fr);padding:4px 17px;min-height:31px}
 .log-dialog.style-d .options-line{display:none}
 .log-dialog.style-d .b-inline-detail{display:none}
+/* 三栏工作台拖动分隔条 */
+.d-split{position:absolute;z-index:8;background:transparent;touch-action:none;user-select:none}
+.d-split.v{width:9px;top:0;bottom:0;margin-left:-4px;cursor:col-resize}
+.d-split.v.side{left:var(--side-w,216px)}
+.d-split.v.rev{left:calc(var(--side-w,216px) + var(--rev-w,400px))}
+.d-split.h{height:9px;margin-top:-4px;top:var(--msg-h,170px);left:calc(var(--side-w,216px) + var(--rev-w,400px));right:0;cursor:row-resize}
+.d-split::after{content:"";position:absolute;border-radius:2px;background:transparent;transition:background .12s ease}
+.d-split.v::after{left:3px;top:0;bottom:0;width:3px}
+.d-split.h::after{top:3px;left:0;right:0;height:3px}
+.d-split:hover::after,.d-split.dragging::after{background:var(--accent)}
+.d-split:hover,.d-split.dragging{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+/* 表头列宽拖动把手 */
+.log-dialog.style-d .rev-head span,.log-dialog.style-d .path-head span{position:relative}
+.col-resizer{position:absolute;top:-4px;bottom:-4px;right:-7px;width:12px;cursor:col-resize;z-index:5;touch-action:none;display:block}
+.col-resizer::after{content:"";position:absolute;left:5px;top:5px;bottom:5px;width:2px;border-radius:1px;background:transparent;transition:background .12s ease}
+.col-resizer:hover::after,.col-resizer.dragging::after{background:var(--accent)}
 </style>

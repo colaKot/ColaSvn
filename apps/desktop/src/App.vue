@@ -25,6 +25,8 @@ import {
   type StatusEntry,
   type SvnCandidate,
   type SvnDetection,
+  type TapdConfig,
+  type TapdProject,
   type UpdateResult,
   type WorkingCopyInfo,
 } from "./types";
@@ -1028,6 +1030,71 @@ async function loadShellStatus() {
   }
 }
 
+/* ---------------- TAPD 集成 ---------------- */
+const tapdCfg = ref<TapdConfig>({ token: "", workspace_id: "", workspace_name: "", username: "" });
+const tapdProjects = ref<TapdProject[]>([]);
+const tapdChecking = ref(false);
+const tapdStatus = ref<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
+
+async function loadTapd() {
+  try {
+    const cfg = await api.tapdGetConfig();
+    tapdCfg.value = {
+      token: cfg.token ?? "",
+      workspace_id: cfg.workspace_id ?? "",
+      workspace_name: cfg.workspace_name ?? "",
+      username: cfg.username ?? "",
+    };
+    if (tapdCfg.value.token.trim()) {
+      tapdProjects.value = await api.tapdListProjects(tapdCfg.value.token).catch(() => []);
+    } else {
+      tapdProjects.value = [];
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function saveAndCheckTapd() {
+  if (tapdChecking.value) return;
+  const token = tapdCfg.value.token.trim();
+  if (!token) {
+    tapdStatus.value = { kind: "err", text: "请先粘贴 TAPD 个人访问令牌" };
+    return;
+  }
+  tapdChecking.value = true;
+  tapdStatus.value = { kind: "info", text: "正在校验令牌并获取项目列表…" };
+  try {
+    await api.tapdVerifyToken(token);
+    const projects = await api.tapdListProjects(token);
+    tapdProjects.value = projects;
+    if (projects.length && !projects.some((p) => p.id === tapdCfg.value.workspace_id)) {
+      tapdCfg.value.workspace_id = projects[0].id;
+      tapdCfg.value.workspace_name = projects[0].name;
+    }
+    tapdCfg.value = await api.tapdSaveConfig({ ...tapdCfg.value, token });
+    tapdStatus.value = { kind: "ok", text: `令牌有效，找到 ${projects.length} 个参与项目` };
+  } catch (e) {
+    tapdStatus.value = { kind: "err", text: String(e) };
+  } finally {
+    tapdChecking.value = false;
+  }
+}
+
+async function saveTapdSelection() {
+  const picked = tapdProjects.value.find((p) => p.id === tapdCfg.value.workspace_id);
+  if (picked) tapdCfg.value.workspace_name = picked.name;
+  try {
+    tapdCfg.value = await api.tapdSaveConfig({ ...tapdCfg.value });
+    tapdStatus.value = {
+      kind: "ok",
+      text: `已保存 TAPD 配置：项目「${tapdCfg.value.workspace_name || tapdCfg.value.workspace_id}」`,
+    };
+  } catch (e) {
+    tapdStatus.value = { kind: "err", text: String(e) };
+  }
+}
+
 async function refreshSvn() {
   try {
     svnState.value = await api.detectSvn();
@@ -1123,6 +1190,10 @@ function statusClass(kind: ChangeKind): string {
   return `k-${kindKey(kind)}`;
 }
 
+watch(showSettings, (open) => {
+  if (open) void loadTapd();
+});
+
 watch(showIgnored, (val) => {
   localStorage.setItem("colasvn.showIgnored", val ? "1" : "0");
   if (!val && filter.value === "ignored") filter.value = "all";
@@ -1214,10 +1285,14 @@ onBeforeUnmount(() => {
           <button :class="{ active: locale === 'zh' }" @click="switchLanguage('zh')">中文</button>
           <button :class="{ active: locale === 'en' }" @click="switchLanguage('en')">EN</button>
         </div>
-        <button class="icon-btn" :title="theme === 'light' ? '切换深色主题' : '切换浅色主题'" @click="setTheme(theme === 'light' ? 'dark' : 'light')">
-          {{ theme === "light" ? "☾" : "☀" }}
+        <button class="top-action" :title="theme === 'light' ? '切换深色主题' : '切换浅色主题'" @click="setTheme(theme === 'light' ? 'dark' : 'light')">
+          <AppIcon :name="theme === 'light' ? 'moon' : 'sun'" :size="15" />
+          <span>{{ theme === "light" ? "深色" : "浅色" }}</span>
         </button>
-        <button class="icon-btn" title="设置" @click="showSettings = true"><AppIcon class="icon-btn-img ai-settings" name="settings" :size="18" /></button>
+        <button class="top-action" title="设置" @click="showSettings = true">
+          <AppIcon name="settings" :size="15" />
+          <span>设置</span>
+        </button>
       </div>
     </header>
 
@@ -1762,6 +1837,32 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="settings-block">
+          <b>TAPD 集成</b>
+          <p>
+            在 TAPD 右上角「我的设置 → 个人访问令牌」创建令牌后粘贴到这里；令牌只保存在本机（%APPDATA%\ColaSvn\tapd.json），调用 api.tapd.cn。配置好后，提交窗口会显示「TAPD 关联」按钮，可选择需求 / 缺陷并把编号和名称写进提交说明。
+          </p>
+          <div class="path-row">
+            <input v-model="tapdCfg.token" type="password" autocomplete="off" placeholder="粘贴 TAPD 个人访问令牌" />
+            <button class="cmd primary" :disabled="tapdChecking" @click="saveAndCheckTapd">
+              {{ tapdChecking ? "校验中…" : "保存并校验" }}
+            </button>
+          </div>
+          <div v-if="tapdProjects.length" class="path-row">
+            <select v-model="tapdCfg.workspace_id" class="tapd-select" @change="saveTapdSelection">
+              <option v-for="p in tapdProjects" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+            </select>
+            <input v-model="tapdCfg.username" placeholder="你的 TAPD 昵称，如 G葛玄" @keydown.enter="saveTapdSelection" />
+            <button class="cmd" @click="saveTapdSelection">保存</button>
+          </div>
+          <div v-else-if="tapdCfg.workspace_id" class="path-row">
+            <input :value="`${tapdCfg.workspace_name || tapdCfg.workspace_id}（${tapdCfg.workspace_id}）`" disabled />
+          </div>
+          <div v-if="tapdProjects.length" class="settings-status tapd-hint">
+            选择项目；昵称用于筛选「我待办 / 我负责」的需求和缺陷，填 TAPD 上显示的名字（如 G葛玄）。
+          </div>
+          <div v-if="tapdStatus" class="settings-status" :class="{ bad: tapdStatus.kind === 'err' }">{{ tapdStatus.text }}</div>
+        </div>
+        <div class="settings-block">
           <b>检查修改</b>
           <p>被 svn:ignore 或全局忽略规则屏蔽的项默认不显示。开启后会向 svn status 传入 --no-ignore，可查看被忽略的文件和目录（大目录扫描会稍慢）。</p>
           <label class="settings-toggle">
@@ -2033,6 +2134,10 @@ onBeforeUnmount(() => {
 .lang-switch{border-radius:8px;height:28px;border-color:var(--line);overflow:hidden}
 .lang-switch button{font-size:11px;padding:0 8px;color:var(--ink-muted)}
 .lang-switch button.active{background:var(--accent-soft);color:var(--accent-ink)}
+.top-action{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 11px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-raised);color:var(--ink);font-size:11.5px;font-weight:650;cursor:pointer;white-space:nowrap;transition:border-color .14s ease,background .14s ease,color .14s ease}
+.top-action:hover{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent-ink)}
+.top-action:active{transform:translateY(.5px)}
+.top-action .app-icon{flex:none;display:block}
 .icon-btn{width:32px;height:32px;border-radius:8px;color:var(--ink-muted);font-size:15px}
 .icon-btn:hover{background:var(--surface-sunken);color:var(--ink)}
 .icon-btn-img{border-radius:4px}
@@ -2218,6 +2323,8 @@ onBeforeUnmount(() => {
 .settings-toggle input{accent-color:var(--accent)}
 .path-row{gap:8px}
 .path-row input{height:32px;border-radius:8px;font-size:11px;padding:0 10px}
+.tapd-select{flex:1.4;min-width:0;height:32px;padding:0 8px;font-size:11.5px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink)}
+.tapd-hint{color:var(--ink-muted)}
 .settings-status{font-size:11.5px;line-height:1.6}
 .svn-candidates{border-radius:9px;border-color:var(--line);background:var(--surface)}
 .svn-cand{padding:8px 10px;border-bottom-color:var(--line)}

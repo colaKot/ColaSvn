@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { api } from "../api";
-import type { ShellMenuStatus, SvnCandidate, SvnDetection } from "../types";
+import type { ShellMenuStatus, SvnCandidate, SvnDetection, TapdConfig, TapdProject } from "../types";
 import { LOG_STYLES, logStyle, setLogStyle } from "../logStyles";
 
 const emit = defineEmits<{
@@ -16,6 +16,69 @@ const shellState = ref<ShellMenuStatus>({ installed: false, exePath: null, curre
 const showIgnored = ref(false);
 const toast = ref<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
 let toastTimer: number | null = null;
+
+/* ---------------- TAPD 集成 ---------------- */
+const tapdCfg = ref<TapdConfig>({ token: "", workspace_id: "", workspace_name: "", username: "" });
+const tapdProjects = ref<TapdProject[]>([]);
+const tapdChecking = ref(false);
+const tapdStatus = ref<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
+
+async function loadTapd() {
+  try {
+    const cfg = await api.tapdGetConfig();
+    tapdCfg.value = {
+      token: cfg.token ?? "",
+      workspace_id: cfg.workspace_id ?? "",
+      workspace_name: cfg.workspace_name ?? "",
+      username: cfg.username ?? "",
+    };
+    if (tapdCfg.value.token.trim()) {
+      tapdProjects.value = await api.tapdListProjects(tapdCfg.value.token).catch(() => []);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function saveAndCheckTapd() {
+  if (tapdChecking.value) return;
+  const token = tapdCfg.value.token.trim();
+  if (!token) {
+    tapdStatus.value = { kind: "err", text: "请先粘贴 TAPD 个人访问令牌" };
+    return;
+  }
+  tapdChecking.value = true;
+  tapdStatus.value = { kind: "info", text: "正在校验令牌并获取项目列表…" };
+  try {
+    await api.tapdVerifyToken(token);
+    const projects = await api.tapdListProjects(token);
+    tapdProjects.value = projects;
+    if (projects.length && !projects.some((p) => p.id === tapdCfg.value.workspace_id)) {
+      tapdCfg.value.workspace_id = projects[0].id;
+      tapdCfg.value.workspace_name = projects[0].name;
+    }
+    tapdCfg.value = await api.tapdSaveConfig({ ...tapdCfg.value, token });
+    tapdStatus.value = { kind: "ok", text: `令牌有效，找到 ${projects.length} 个参与项目` };
+  } catch (e) {
+    tapdStatus.value = { kind: "err", text: String(e) };
+  } finally {
+    tapdChecking.value = false;
+  }
+}
+
+async function saveTapdSelection() {
+  const picked = tapdProjects.value.find((p) => p.id === tapdCfg.value.workspace_id);
+  if (picked) tapdCfg.value.workspace_name = picked.name;
+  try {
+    tapdCfg.value = await api.tapdSaveConfig({ ...tapdCfg.value });
+    tapdStatus.value = {
+      kind: "ok",
+      text: `已保存 TAPD 配置：项目「${tapdCfg.value.workspace_name || tapdCfg.value.workspace_id}」`,
+    };
+  } catch (e) {
+    tapdStatus.value = { kind: "err", text: String(e) };
+  }
+}
 
 function notify(text: string, kind: "ok" | "err" | "info" = "info") {
   toast.value = { kind, text };
@@ -123,7 +186,7 @@ function toggleShowIgnored(e: Event) {
 
 onMounted(async () => {
   showIgnored.value = localStorage.getItem("colasvn.showIgnored") === "1";
-  await Promise.all([refreshSvn(), loadShellStatus()]);
+  await Promise.all([refreshSvn(), loadShellStatus(), loadTapd()]);
 });
 </script>
 
@@ -186,6 +249,33 @@ onMounted(async () => {
       </section>
 
       <section class="settings-block">
+        <b>TAPD 集成</b>
+        <p>
+          在 TAPD 右上角「我的设置 → 个人访问令牌」创建令牌后粘贴到这里；令牌只保存在本机（%APPDATA%\ColaSvn\tapd.json），调用 api.tapd.cn。配置好后，提交窗口可点「TAPD 关联」选择需求 / 缺陷，自动把编号和名称写进提交说明。
+        </p>
+        <div class="path-row">
+          <input v-model="tapdCfg.token" type="password" autocomplete="off" placeholder="粘贴 TAPD 个人访问令牌" />
+          <button class="cmd primary" :disabled="tapdChecking" @click="saveAndCheckTapd">
+            {{ tapdChecking ? "校验中…" : "保存并校验" }}
+          </button>
+        </div>
+        <div v-if="tapdProjects.length" class="path-row">
+          <select v-model="tapdCfg.workspace_id" @change="saveTapdSelection">
+            <option v-for="p in tapdProjects" :key="p.id" :value="p.id">{{ p.name }}（{{ p.id }}）</option>
+          </select>
+          <input v-model="tapdCfg.username" placeholder="你的 TAPD 昵称，如 G葛玄" @keydown.enter="saveTapdSelection" />
+          <button class="cmd" @click="saveTapdSelection">保存</button>
+        </div>
+        <div v-else-if="tapdCfg.workspace_id" class="path-row">
+          <input :value="`${tapdCfg.workspace_name || tapdCfg.workspace_id}（${tapdCfg.workspace_id}）`" disabled />
+        </div>
+        <div v-if="tapdProjects.length" class="settings-status tapd-hint">
+          选择项目；昵称用于筛选「我待办 / 我负责」的需求和缺陷，填 TAPD 上显示的名字（如 G葛玄）。
+        </div>
+        <div v-if="tapdStatus" class="settings-status" :class="{ bad: tapdStatus.kind === 'err' }">{{ tapdStatus.text }}</div>
+      </section>
+
+      <section class="settings-block">
         <b>检查修改</b>
         <p>被 svn:ignore 或全局忽略规则屏蔽的项默认不显示。开启后会向 svn status 传入 --no-ignore，可查看被忽略的文件和目录（大目录扫描会稍慢）。</p>
         <label class="settings-toggle">
@@ -233,6 +323,8 @@ onMounted(async () => {
 .settings-toggle input{width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
 .path-row{display:flex;gap:7px}
 .path-row input{flex:1;height:30px;padding:0 8px;font-family:var(--mono);font-size:10.5px;border:1px solid var(--line-strong);border-radius:3px;background:var(--surface);color:var(--ink)}
+.path-row select{flex:1.4;min-width:0;height:34px;padding:0 8px;font-size:11.5px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink)}
+.tapd-hint{color:var(--ink-muted)}
 .settings-status{font-size:11px;color:var(--ok-ink);word-break:break-all}
 .settings-status.bad{color:var(--danger-ink)}
 .link{border:0;background:transparent;color:var(--accent-ink);font-size:11.5px;padding:0 3px;font-weight:600;cursor:pointer;margin-left:6px}

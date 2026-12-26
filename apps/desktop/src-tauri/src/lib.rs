@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use svn_core::{
     WorkingCopyInfo,
 };
 use svn_engine::{discover_svn_candidates, probe_svn_version, resolve_svn_path, SvnCliEngine};
+mod tapd;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -113,6 +114,88 @@ fn persist_svn_path(path: Option<&Path>) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/* ---------------- 窗口大小持久化（按窗口键保存，逻辑像素） ---------------- */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWindowSize {
+    w: f64,
+    h: f64,
+}
+
+fn window_sizes_file() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)?;
+    Some(base.join("ColaSvn").join("window-sizes.json"))
+}
+
+fn load_window_sizes() -> HashMap<String, SavedWindowSize> {
+    window_sizes_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn persist_window_size(key: &str, w: f64, h: f64) -> Result<(), String> {
+    let Some(file) = window_sizes_file() else {
+        return Ok(());
+    };
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut map = load_window_sizes();
+    map.insert(key.to_string(), SavedWindowSize { w, h });
+    let text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&file, text).map_err(|e| e.to_string())
+}
+
+/// 取上次保存的窗口大小；没有或尺寸不合法时用默认值。
+fn saved_or_default_window_size(key: &str, def_w: f64, def_h: f64, min_w: f64, min_h: f64) -> (f64, f64) {
+    match load_window_sizes().get(key) {
+        Some(s)
+            if s.w.is_finite()
+                && s.h.is_finite()
+                && s.w >= min_w
+                && s.h >= min_h
+                && s.w <= 10000.0
+                && s.h <= 8000.0 =>
+        {
+            (s.w, s.h)
+        }
+        _ => (def_w, def_h),
+    }
+}
+
+/// 监听窗口尺寸变化，窗口销毁（关闭）时把最后的逻辑尺寸写入配置文件。
+fn attach_window_size_memory(window: &tauri::WebviewWindow, key: &str) {
+    let key = key.to_string();
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let last: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
+    let last_in_event = last.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Resized(ps) => {
+            if ps.width == 0 || ps.height == 0 {
+                return;
+            }
+            let w = ps.width as f64 / scale;
+            let h = ps.height as f64 / scale;
+            if w >= 200.0 && h >= 150.0 {
+                if let Ok(mut guard) = last_in_event.lock() {
+                    *guard = Some((w, h));
+                }
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            if let Ok(guard) = last_in_event.lock() {
+                if let Some((w, h)) = *guard {
+                    let _ = persist_window_size(&key, w, h);
+                }
+            }
+        }
+        _ => {}
+    });
 }
 
 fn detection_from_path(path: Option<PathBuf>) -> SvnDetection {
@@ -587,6 +670,31 @@ async fn svn_resolve_conflict(
 }
 
 #[tauri::command]
+async fn svn_tree_conflict_info(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<svn_engine::TreeConflictInfo, String> {
+    let engine = engine_for(&state)?;
+    tauri::async_runtime::spawn_blocking(move || engine.tree_conflict_info(&path))
+        .await
+        .map_err(|e| format!("任务执行失败：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn svn_resolve_tree_conflict(
+    state: State<'_, AppState>,
+    path: String,
+    choice: String,
+) -> Result<svn_engine::ConflictResolveResult, String> {
+    let engine = engine_for(&state)?;
+    tauri::async_runtime::spawn_blocking(move || engine.resolve_tree_conflict(&path, &choice))
+        .await
+        .map_err(|e| format!("任务执行失败：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn svn_checkout(
     state: State<'_, AppState>,
     url: String,
@@ -778,7 +886,10 @@ fn log_start(
                     },
                 );
             }
-        } else if query.start_revision.is_none() && !collected.is_empty() {
+        } else if query.start_revision.is_none()
+            && query.end_revision.is_none()
+            && !collected.is_empty()
+        {
             if let Ok(mut cache) = log_cache.lock() {
                 cache.put(cache_key, collected);
             }
@@ -1225,14 +1336,17 @@ fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
     if let Some(window) = app.get_webview_window("main") {
         return Ok(window);
     }
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let (size_w, size_h) = saved_or_default_window_size("main", 1440.0, 900.0, 1080.0, 680.0);
+    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("ColaSvn")
-        .inner_size(1440.0, 900.0)
+        .inner_size(size_w, size_h)
         .min_inner_size(1080.0, 680.0)
         .resizable(true)
         .center()
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    attach_window_size_memory(&window, "main");
+    Ok(window)
 }
 
 fn focus_main_window(app: &AppHandle) {
@@ -1420,6 +1534,7 @@ fn open_task_window(app: &AppHandle, action: &ShellAction) -> Result<(), String>
     } else {
         format!("{} - {} - ColaSvn", action.path, title_zh)
     };
+    let (width, height) = saved_or_default_window_size(key, width, height, min_width, min_height);
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(width, height)
@@ -1429,6 +1544,7 @@ fn open_task_window(app: &AppHandle, action: &ShellAction) -> Result<(), String>
         .focused(true)
         .build()
         .map_err(|e| e.to_string())?;
+    attach_window_size_memory(&window, key);
     raise_task_window(&window);
     raise_task_window_deferred(app, &label);
     Ok(())
@@ -1568,6 +1684,8 @@ pub fn run() {
             svn_cleanup,
             svn_resolve,
             svn_resolve_conflict,
+            svn_tree_conflict_info,
+            svn_resolve_tree_conflict,
             svn_checkout,
             svn_switch,
             log_start,
@@ -1579,6 +1697,12 @@ pub fn run() {
             install_shell_menu,
             uninstall_shell_menu,
             shell_menu_status,
+            tapd::tapd_get_config,
+            tapd::tapd_save_config,
+            tapd::tapd_verify_token,
+            tapd::tapd_list_projects,
+            tapd::tapd_my_items,
+            tapd::tapd_search_items,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ColaSvn");

@@ -21,6 +21,10 @@ import type {
   StatusResponse,
   SvnCandidate,
   SvnDetection,
+  TapdConfig,
+  TapdItem,
+  TapdProject,
+  TreeConflictInfo,
   UpdateResult,
   WorkingCopyInfo,
 } from "./types";
@@ -102,6 +106,9 @@ export const api = {
   resolve: (path: string) => invoke<string>("svn_resolve", { path }),
   resolveConflict: (path: string, choice: "mine-full" | "theirs-full") =>
     invoke<ConflictResolveResult>("svn_resolve_conflict", { path, choice }),
+  treeConflictInfo: (path: string) => invoke<TreeConflictInfo>("svn_tree_conflict_info", { path }),
+  resolveTreeConflict: (path: string, choice: "theirs" | "working") =>
+    invoke<ConflictResolveResult>("svn_resolve_tree_conflict", { path, choice }),
   checkout: (
     url: string,
     dest: string,
@@ -137,6 +144,14 @@ export const api = {
     listen("open-settings", () => cb()),
   onWorkingCopyChanged: (cb: (path: string) => void): Promise<UnlistenFn> =>
     listen<string>("working-copy-changed", (ev) => cb(ev.payload)),
+  tapdGetConfig: () => invoke<TapdConfig>("tapd_get_config"),
+  tapdSaveConfig: (config: TapdConfig) => invoke<TapdConfig>("tapd_save_config", { config }),
+  tapdVerifyToken: (token: string) => invoke<string>("tapd_verify_token", { token }),
+  tapdListProjects: (token: string) => invoke<TapdProject[]>("tapd_list_projects", { token }),
+  tapdMyItems: (workspaceId: string, username: string) =>
+    invoke<TapdItem[]>("tapd_my_items", { workspaceId, username }),
+  tapdSearchItems: (workspaceId: string, username: string, kind: "story" | "bug", keyword: string) =>
+    invoke<TapdItem[]>("tapd_search_items", { workspaceId, username, kind, keyword }),
 };
 
 import { locale } from "./i18n";
